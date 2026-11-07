@@ -1,0 +1,17 @@
+[package]
+name = "synthroute-nn"
+description = "Neural network layers, optimizer and gradient penalty for SynthRoute"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+synthroute-core.workspace = true
+burn.workspace = true
+ndarray.workspace = true
+rayon.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

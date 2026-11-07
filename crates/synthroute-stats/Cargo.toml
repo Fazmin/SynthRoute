@@ -1,0 +1,19 @@
+[package]
+name = "synthroute-stats"
+description = "Distributions, quantile tables, copula math and mixture models for SynthRoute"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+synthroute-core.workspace = true
+faer.workspace = true
+rayon.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

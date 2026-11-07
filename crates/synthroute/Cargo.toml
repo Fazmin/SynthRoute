@@ -1,0 +1,28 @@
+[package]
+name = "synthroute"
+description = "Transforms, constraints, synthesizers and recipes for tabular synthetic data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+synthroute-core.workspace = true
+synthroute-eval.workspace = true
+synthroute-nn.workspace = true
+synthroute-stats.workspace = true
+chrono.workspace = true
+fake.workspace = true
+postcard.workspace = true
+rand_core.workspace = true
+rayon.workspace = true
+regex.workspace = true
+regex-syntax.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

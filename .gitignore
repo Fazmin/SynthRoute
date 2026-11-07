@@ -1,0 +1,6 @@
+/target
+*.srm
+.DS_Store
+/benchmarks/data
+**/tests/snapshots/*.diff.png
+**/tests/snapshots/*.new.png

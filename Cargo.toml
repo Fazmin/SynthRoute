@@ -1,0 +1,83 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/synthroute-core",
+    "crates/synthroute-stats",
+    "crates/synthroute-nn",
+    "crates/synthroute-eval",
+    "crates/synthroute",
+    "crates/synthroute-cli",
+    "crates/synthroute-store",
+    "crates/synthroute-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+synthroute-core = { path = "crates/synthroute-core" }
+synthroute-stats = { path = "crates/synthroute-stats" }
+synthroute-nn = { path = "crates/synthroute-nn" }
+synthroute-eval = { path = "crates/synthroute-eval" }
+synthroute = { path = "crates/synthroute" }
+synthroute-store = { path = "crates/synthroute-store" }
+
+# Data and serialization
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+csv = "1.4"
+indexmap = { version = "2", features = ["serde"] }
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+regex = "1.13"
+regex-syntax = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = { version = "0.10", default-features = false, features = ["std"] }
+thiserror = "2"
+
+# Numerics. Default features stay off: the review found faer's default `npy`
+# feature can pull a C build on some targets. Never build with --all-features,
+# which would enable ndarray's BLAS option.
+faer = { version = "0.24", default-features = false, features = ["std", "linalg"] }
+ndarray = { version = "0.17", default-features = false, features = ["std"] }
+rayon = "1.12"
+
+# Neural network engine candidate, decided by the spike at milestone 7.
+burn = { version = "0.22", default-features = false, features = ["std", "ndarray", "autodiff"] }
+
+# PII generation
+fake = "5.1"
+rand_core = "0.10"
+
+# CLI
+clap = { version = "4.6", features = ["derive"] }
+
+# Desktop app and its store. rusqlite's bundled SQLite is the only C code allowed.
+crossbeam-channel = "0.5"
+directories = "6"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui = "0.37"
+egui_extras = "0.37"
+egui_plot = "0.38"
+rfd = "0.17"
+rusqlite = { version = "0.41", features = ["bundled"] }
+
+# Testing
+egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
+proptest = "1.12"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"

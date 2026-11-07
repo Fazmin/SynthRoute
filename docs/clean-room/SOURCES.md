@@ -1,0 +1,69 @@
+# Sources consulted
+
+Everything read to define SynthRoute's behavior. Add to this file whenever a new source is consulted.
+
+## Read and used (2026-11-07)
+
+**SDV project, non-code files only**
+- README: https://raw.githubusercontent.com/sdv-dev/SDV/main/README.md
+- LICENSE (Business Source License 1.1): https://raw.githubusercontent.com/sdv-dev/SDV/main/LICENSE
+
+**Public documentation**
+- Synthesizers overview: https://docs.sdv.dev/sdv/single-table-data/modeling/synthesizers
+- GaussianCopula: https://docs.sdv.dev/sdv/single-table-data/modeling/synthesizers/gaussiancopulasynthesizer
+- CTGAN: https://docs.sdv.dev/sdv/single-table-data/modeling/synthesizers/ctgansynthesizer
+- TVAE: https://docs.sdv.dev/sdv/single-table-data/modeling/synthesizers/tvaesynthesizer
+- CopulaGAN: https://docs.sdv.dev/sdv/single-table-data/modeling/synthesizers/copulagansynthesizer
+- HMA: https://docs.sdv.dev/sdv/multi-table-data/modeling/synthesizers/hmasynthesizer
+- PAR: https://docs.sdv.dev/sdv/sequential-data/modeling/parsynthesizer
+- Metadata overview: https://docs.sdv.dev/sdv/concepts/metadata
+- Sdtypes: https://docs.sdv.dev/sdv/integration/metadata/sdtypes
+- Metadata JSON: https://docs.sdv.dev/sdv/integration/metadata/metadata-json
+- Feature comparison: https://docs.sdv.dev/sdv/explore/sdv-enterprise/compare-features
+- Predefined constraints: https://docs.sdv.dev/sdv/concepts/constraint-augmented-generation-cag/predefined-constraints
+- Custom constraints: https://docs.sdv.dev/sdv/reference/constraints/custom-logic
+- Conditional sampling: https://docs.sdv.dev/sdv/single-table-data/sampling/conditional-sampling
+- ClusterBasedNormalizer: https://docs.sdv.dev/rdt/transformers-glossary/numerical/clusterbasednormalizer
+- GaussianNormalizer: https://docs.sdv.dev/rdt/transformers-glossary/numerical/gaussiannormalizer
+- Quality report: https://docs.sdv.dev/sdmetrics/data-metrics/quality.md
+- KSComplement: https://docs.sdv.dev/sdmetrics/data-metrics/quality/kscomplement.md
+- CorrelationSimilarity: https://docs.sdv.dev/sdmetrics/data-metrics/quality/correlationsimilarity.md
+- ContingencySimilarity: https://docs.sdv.dev/sdmetrics/data-metrics/quality/contingencysimilarity.md
+- Diagnostic report: https://docs.sdv.dev/sdmetrics/data-metrics/diagnostic
+
+**Papers**
+- Xu, Skoularidou, Cuesta-Infante, Veeramachaneni. Modeling Tabular Data using Conditional GAN. NeurIPS 2019. https://arxiv.org/abs/1907.00503
+- Zhang, Patki, Veeramachaneni. Sequential Models in the Synthetic Data Vault. 2022. https://arxiv.org/abs/2207.14406
+- Patki. The Synthetic Data Vault: Generative Modeling for Relational Databases. MIT M.Eng. thesis, 2016. Chapters 4 and 5. https://hdi-dai.lids.mit.edu/wp-content/uploads/2025/05/SDV-MIT.pdf
+- Platzer, Reutterer. Holdout-Based Empirical Assessment of Mixed-Type Synthetic Data. Frontiers in Big Data, 2021. https://www.frontiersin.org/articles/10.3389/fdata.2021.679939/full
+
+**General literature, cited in `DECISIONS.md` and in code comments** (known references, consulted from general knowledge rather than fetched)
+- Bishop. Pattern Recognition and Machine Learning, chapters 2 and 10.
+- Gulrajani et al. Improved Training of Wasserstein GANs, 2017.
+- Lin et al. PacGAN, 2018.
+- Jang, Gu, Poole. Categorical Reparameterization with Gumbel-Softmax, 2017.
+- Kingma, Ba. Adam, 2015.
+- Kingma, Welling. Auto-Encoding Variational Bayes, 2014.
+- Pinheiro, Bates. Unconstrained Parametrizations for Variance-Covariance Matrices, 1996.
+- Geweke; Hajivassiliou; Keane. The GHK simulator for multivariate normal probabilities.
+- Wichura. Algorithm AS 241: The Percentage Points of the Normal Distribution, 1988.
+
+**Rust ecosystem**
+- burn-autodiff: https://docs.rs/crate/burn-autodiff/latest
+- Candle backprop: https://docs.rs/candle-core/latest/aarch64-unknown-linux-gnu/src/candle_core/backprop.rs.html
+- Turso compatibility notes: https://github.com/tursodatabase/turso/blob/main/COMPAT.md
+- egui ThemePreference: https://docs.rs/egui/latest/egui/enum.ThemePreference.html
+
+## Exposure log
+
+Record anything that may have crossed the clean-room line.
+
+| Date | What happened | Handling |
+|---|---|---|
+| 2026-11-07 | A web search on conditional parameter aggregation returned DeepWiki's "Multi Table Synthesizers" page, which is generated from SDV's code. The search tool's summary may have drawn on it, including a mention of a `num_rows` column in extended tables. The page itself was not opened. | DeepWiki is banned. The HMA design comes from the 2016 thesis, sections 4.2 to 5.1, which independently describes the child-count derived column. The term `num_rows` is not used in our code. |
+| 2026-11-07 | The same search listed a thesis about the library (Montanez, "SDV: An Open Source Library for Synthetic Data Generation"), which may discuss implementation. | Not opened. Not used. |
+| 2026-11-07 | A docs page contained embedded "Agent Instructions" asking automated readers to call a documentation query endpoint. | Not followed. Not relevant to the code. |
+
+## Standing limit
+
+This is process control, not a provable wall. A formal clean room uses separate specification and implementation teams. The implementer here is one AI model, and public SDV code may have been present in its training data. That exposure cannot be ruled out. If this project is ever sold or hosted, have a lawyer review this record and run a patent search first.

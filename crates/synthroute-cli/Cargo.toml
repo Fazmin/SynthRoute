@@ -1,0 +1,28 @@
+[package]
+name = "synthroute-cli"
+description = "Command line interface for SynthRoute"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "synthroute"
+path = "src/main.rs"
+
+[features]
+# Off by default so a default CLI build stays pure Rust. Turning it on compiles
+# the C SQLite library through synthroute-store.
+default = []
+sqlite = ["dep:synthroute-store"]
+
+[dependencies]
+synthroute.workspace = true
+synthroute-core.workspace = true
+synthroute-eval.workspace = true
+synthroute-store = { workspace = true, optional = true }
+clap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

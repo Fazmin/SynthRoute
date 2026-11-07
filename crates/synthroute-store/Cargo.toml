@@ -1,0 +1,16 @@
+[package]
+name = "synthroute-store"
+description = "App database and SQLite import/export. Compiles the C SQLite library: the only C code allowed in this workspace."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+synthroute-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

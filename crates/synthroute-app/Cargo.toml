@@ -1,0 +1,32 @@
+[package]
+name = "synthroute-app"
+description = "SynthRoute desktop app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "synthroute-app"
+path = "src/main.rs"
+
+[dependencies]
+synthroute.workspace = true
+synthroute-core.workspace = true
+synthroute-eval.workspace = true
+synthroute-store.workspace = true
+crossbeam-channel.workspace = true
+directories.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+egui_plot.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+egui_kittest.workspace = true
+
+[lints]
+workspace = true
