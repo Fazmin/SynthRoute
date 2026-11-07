@@ -19,8 +19,8 @@ use synthroute::{
 use synthroute_core::pii_radar::{ScanOptions, scan_against_metadata, scan_table};
 use synthroute_core::{Dataset, JobEvent};
 use synthroute_eval::{
-    AuditOptions, diagnostic, diagnostic_hints, diagnostic_single, privacy_audit, quality,
-    quality_hints, quality_single, score_band, sequential_report,
+    AuditOptions, column_comparison, diagnostic, diagnostic_hints, diagnostic_single, pair_grid,
+    privacy_audit, quality, quality_hints, quality_single, score_band, sequential_report,
 };
 
 type CliResult<T> = Result<T, SynthError>;
@@ -251,6 +251,9 @@ enum Command {
         synthetic: PathBuf,
         #[arg(long, short)]
         metadata: PathBuf,
+        /// Also write the data behind the comparison charts to this JSON file.
+        #[arg(long)]
+        plots: Option<PathBuf>,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -477,8 +480,9 @@ fn run(command: Command, job: &Job) -> CliResult<()> {
             real,
             synthetic,
             metadata,
+            plots,
             json,
-        } => evaluate(&real, &synthetic, &metadata, json),
+        } => evaluate(&real, &synthetic, &metadata, plots.as_deref(), json),
         Command::Audit {
             train,
             holdout,
@@ -1147,15 +1151,66 @@ struct EvaluationOutput<'a> {
     sequences: Option<&'a synthroute_eval::SequentialReport>,
 }
 
+/// The data behind one table's comparison charts.
+#[derive(Serialize)]
+struct TablePlots {
+    columns: Vec<synthroute_eval::ColumnComparison>,
+    pairs: synthroute_eval::PairGrid,
+}
+
+/// Writes the data behind the comparison charts, by table.
+fn write_plots(
+    path: &Path,
+    real: &Dataset,
+    synthetic: &Dataset,
+    metadata: &Metadata,
+) -> CliResult<()> {
+    let mut plots = BTreeMap::new();
+    // One table's files can have any names, so they pair by position.
+    let single = metadata.tables.len() == 1;
+    for (name, meta) in &metadata.tables {
+        let find = |data: &'_ Dataset| -> CliResult<Table> {
+            let table = if single {
+                data.values().next()
+            } else {
+                data.get(name)
+            };
+            table
+                .cloned()
+                .ok_or_else(|| SynthError::UnknownTable(name.clone()))
+        };
+        let (real_table, synthetic_table) = (find(real)?, find(synthetic)?);
+        let mut columns = Vec::new();
+        for column in meta.columns.keys() {
+            if let Some(chart) = column_comparison(&real_table, &synthetic_table, meta, column)? {
+                columns.push(chart);
+            }
+        }
+        plots.insert(
+            name.clone(),
+            TablePlots {
+                columns,
+                pairs: pair_grid(&real_table, &synthetic_table, meta)?,
+            },
+        );
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&plots)?)
+        .map_err(|error| SynthError::io(path.display().to_string(), error))
+}
+
 fn evaluate(
     real_path: &Path,
     synthetic_path: &Path,
     metadata_path: &Path,
+    plots: Option<&Path>,
     json: bool,
 ) -> CliResult<()> {
     let metadata = Metadata::load(metadata_path)?;
     let real = read_dataset(real_path)?;
     let synthetic = read_dataset(synthetic_path)?;
+    if let Some(path) = plots {
+        write_plots(path, &real, &synthetic, &metadata)?;
+    }
     let (quality_report, diagnostic_report) = if metadata.tables.len() == 1 {
         let (_, meta) = metadata.only_table()?;
         let first = |data: &Dataset| {

@@ -301,6 +301,33 @@ fn sqlite_round_trips_from_the_command_line() {
 }
 
 #[test]
+fn plot_data_is_written_as_json() {
+    let folder = TempFolder::new("plots");
+    let data = folder.path("bookings.csv");
+    write_bookings(Path::new(&data), 200);
+    let metadata = folder.path("metadata.json");
+    run_ok(&["--quiet", "detect", &data, "--output", &metadata]);
+    let plots = folder.path("plots.json");
+    run_ok(&[
+        "--quiet",
+        "evaluate",
+        "--real",
+        &data,
+        "--synthetic",
+        &data,
+        "--metadata",
+        &metadata,
+        "--plots",
+        &plots,
+    ]);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&plots).unwrap()).unwrap();
+    let table = parsed.as_object().unwrap().values().next().unwrap();
+    assert!(!table["columns"].as_array().unwrap().is_empty(), "{table}");
+    assert!(table.get("pairs").is_some(), "{table}");
+}
+
+#[test]
 fn model_options_that_cannot_apply_get_a_clear_error() {
     let folder = TempFolder::new("bad-model");
     let data = folder.path("bookings.csv");

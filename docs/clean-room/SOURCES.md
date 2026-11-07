@@ -86,6 +86,7 @@ Everything read to define SynthRoute's behavior. Add to this file whenever a new
 **Rust ecosystem**
 - burn-autodiff: https://docs.rs/crate/burn-autodiff/latest
 - Burn 0.22.1 crates from crates.io, built and read for the engine spike (D-031). Not used in the code.
+- UCI Adult dataset, for benchmarks only, licensed CC BY 4.0: Becker, B. and Kohavi, R. (1996). Adult. UCI Machine Learning Repository. https://doi.org/10.24432/C5XW20. Downloaded on 2026-11-07, and not stored in this repository.
 - Candle backprop: https://docs.rs/candle-core/latest/aarch64-unknown-linux-gnu/src/candle_core/backprop.rs.html
 - Turso compatibility notes: https://github.com/tursodatabase/turso/blob/main/COMPAT.md
 - egui ThemePreference: https://docs.rs/egui/latest/egui/enum.ThemePreference.html

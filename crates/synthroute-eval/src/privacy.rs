@@ -239,16 +239,28 @@ pub enum Risk {
 pub struct HoldoutDistance {
     pub median_distance_to_train: f64,
     pub median_distance_to_holdout: f64,
-    /// Share of synthetic rows closer to training than to holdout rows. About
-    /// 0.5 is expected when the model hasn't memorized its training data.
+    /// Share of synthetic rows closer to training than to holdout rows, corrected for
+    /// training rows left out of the comparison. About 0.5 is expected when the model
+    /// hasn't memorized its training data, and 1 means it memorized all of it.
     pub closer_to_train_share: f64,
+    /// The lowest that share plausibly is, given sampling noise. Risk is judged on this,
+    /// since correcting for left-out rows amplifies noise (decision D-069).
+    pub closer_to_train_floor: f64,
+    /// The share of training rows the comparison covered.
+    pub training_coverage: f64,
 }
+
+/// How many standard errors below its estimate the closer-to-training share is judged at.
+const SHARE_NOISE_MARGIN: f64 = 3.0;
 
 /// Options for [`privacy_audit`].
 #[derive(Debug, Clone)]
 pub struct AuditOptions {
-    /// Rows sampled from each table for distance checks, which compare every pair.
+    /// Generated rows sampled for distance checks, which compare every pair.
     pub max_rows: usize,
+    /// Real rows those are compared against. A copied row only stands out if its original
+    /// is among these, so this needs to be far larger than `max_rows`.
+    pub max_reference_rows: usize,
     pub seed: u64,
     /// Known and sensitive columns for the attribute test. Chosen automatically if `None`.
     pub attribute_columns: Option<(Vec<String>, Vec<String>)>,
@@ -257,7 +269,8 @@ pub struct AuditOptions {
 impl Default for AuditOptions {
     fn default() -> Self {
         Self {
-            max_rows: 2000,
+            max_rows: 5000,
+            max_reference_rows: 20_000,
             seed: 0,
             attribute_columns: None,
         }
@@ -284,6 +297,9 @@ pub struct PrivacyAudit {
     /// The same ratio for holdout rows, as a baseline.
     pub holdout_median_nndr: Option<f64>,
     pub attribute_disclosure: Option<DisclosureBreakdown>,
+    /// How well guessing is resisted without these rows: from unseen real rows if given,
+    /// or else from knowing only how common each value is. Risk compares against this.
+    pub attribute_baseline: Option<f64>,
     /// The known and sensitive columns used for the attribute test.
     pub attribute_columns: Option<(Vec<String>, Vec<String>)>,
     /// Plain-language findings, most important first.
@@ -457,6 +473,21 @@ fn row_keys(table: &Table, columns: &[(String, Role)]) -> Result<Vec<Vec<Option<
         .collect())
 }
 
+/// How often always guessing the most common sensitive value would be wrong.
+fn marginal_protection(train: &Table, sensitive: &[String]) -> Result<f64> {
+    let columns: Vec<(String, Role)> = sensitive
+        .iter()
+        .map(|name| (name.clone(), Role::Discrete))
+        .collect();
+    let keys = row_keys(train, &columns)?;
+    let mut counts: BTreeMap<&Vec<Option<String>>, usize> = BTreeMap::new();
+    for key in &keys {
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    let most = counts.values().copied().max().unwrap_or(0) as f64;
+    Ok(1.0 - most / keys.len().max(1) as f64)
+}
+
 /// Share of rows identical to at least one other row.
 fn repeat_rate(rows: &[Vec<Option<String>>]) -> f64 {
     if rows.is_empty() {
@@ -535,8 +566,8 @@ pub fn privacy_audit(
     let encoder = Encoder::fit(&train, &columns)?;
     // With a holdout, train and holdout samples must be the same size, because
     // a larger reference set is closer to everything by chance.
-    let reference_size = holdout.as_ref().map_or(options.max_rows, |h| {
-        options.max_rows.min(h.nrows()).min(train.nrows())
+    let reference_size = holdout.as_ref().map_or(options.max_reference_rows, |h| {
+        options.max_reference_rows.min(h.nrows()).min(train.nrows())
     });
     let train_rows = sampled_rows(train.nrows(), reference_size, options.seed, "audit-train");
     let synthetic_rows = sampled_rows(
@@ -567,12 +598,28 @@ pub fn privacy_audit(
             }
             let mut train_distances: Vec<f64> = to_train.iter().map(|p| p.0).collect();
             let mut holdout_distances: Vec<f64> = to_holdout.iter().map(|p| p.0).collect();
-            let mut baseline = nndr(&holdout_encoded.nearest_two(&train_encoded));
+            // The baseline needs no more rows than the generated side has.
+            let baseline_rows: Vec<usize> = holdout_rows
+                .iter()
+                .copied()
+                .take(options.max_rows)
+                .collect();
+            let baseline_encoded = encoder.encode(table, &baseline_rows)?;
+            let mut baseline = nndr(&baseline_encoded.nearest_two(&train_encoded));
+            let compared = to_train.len().max(1) as f64;
+            let share = wins / compared;
+            let coverage = train_rows.len() as f64 / train.nrows().max(1) as f64;
+            // A memorized row only wins if its original was sampled, so memorization
+            // shows at this coverage, and the rest of the rows stay at one half.
+            let corrected = |value: f64| (0.5 + (value - 0.5) / coverage.max(1e-9)).clamp(0.0, 1.0);
+            let noise = 0.5 / compared.sqrt();
             (
                 Some(HoldoutDistance {
                     median_distance_to_train: median(&mut train_distances),
                     median_distance_to_holdout: median(&mut holdout_distances),
-                    closer_to_train_share: wins / to_train.len().max(1) as f64,
+                    closer_to_train_share: corrected(share),
+                    closer_to_train_floor: corrected(share - SHARE_NOISE_MARGIN * noise),
+                    training_coverage: coverage,
                 }),
                 Some(median(&mut baseline)),
             )
@@ -584,22 +631,25 @@ pub fn privacy_audit(
         .attribute_columns
         .clone()
         .or_else(|| pick_attribute_columns(&train, &columns));
+    let numeric: BTreeSet<String> = columns
+        .iter()
+        .filter(|(_, role)| *role == Role::Continuous)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let attack = |attacker: &Table, known: &[String], sensitive: &[String]| {
+        disclosure_protection(&train, attacker, known, sensitive, &numeric, CapMethod::Cap)
+    };
     let attribute_disclosure = match &attribute_columns {
-        Some((known, sensitive)) => {
-            let numeric: BTreeSet<String> = columns
-                .iter()
-                .filter(|(_, role)| *role == Role::Continuous)
-                .map(|(name, _)| name.clone())
-                .collect();
-            Some(disclosure_protection(
-                &train,
-                &synthetic,
-                known,
-                sensitive,
-                &numeric,
-                CapMethod::Cap,
-            )?)
-        }
+        Some((known, sensitive)) => Some(attack(&synthetic, known, sensitive)?),
+        None => None,
+    };
+    // What an attacker could do without these rows. With unseen real rows, that's a direct
+    // measure, so real correlations in the data don't count against the model.
+    let attribute_baseline = match &attribute_columns {
+        Some((known, sensitive)) => Some(match &holdout {
+            Some(unseen) => attack(unseen, known, sensitive)?.cap_protection,
+            None => marginal_protection(&train, sensitive)?,
+        }),
         None => None,
     };
 
@@ -609,7 +659,7 @@ pub fn privacy_audit(
         holdout_distance.as_ref(),
         median_nndr,
         holdout_median_nndr,
-        attribute_disclosure.as_ref(),
+        attribute_disclosure.as_ref().zip(attribute_baseline),
     );
     Ok(PrivacyAudit {
         risk,
@@ -620,6 +670,7 @@ pub fn privacy_audit(
         median_nndr,
         holdout_median_nndr,
         attribute_disclosure,
+        attribute_baseline,
         attribute_columns,
         findings,
     })
@@ -633,7 +684,7 @@ fn assess(
     holdout_distance: Option<&HoldoutDistance>,
     median_nndr: f64,
     holdout_median_nndr: Option<f64>,
-    attribute: Option<&DisclosureBreakdown>,
+    attribute: Option<(&DisclosureBreakdown, f64)>,
 ) -> (Risk, Vec<String>) {
     let mut risk = Risk::Low;
     let mut findings = Vec::new();
@@ -661,13 +712,14 @@ fn assess(
     match holdout_distance {
         Some(distance) => {
             let share = distance.closer_to_train_share;
-            if share > 0.65 {
+            let floor = distance.closer_to_train_floor;
+            if floor > 0.65 {
                 raise(Risk::High, &mut risk);
                 findings.push(format!(
                     "{:.0}% of synthetic rows sit closer to training rows than to unseen rows (about 50% is expected). The model may have memorized its training data.",
                     share * 100.0
                 ));
-            } else if share > 0.55 {
+            } else if floor > 0.55 {
                 raise(Risk::Medium, &mut risk);
                 findings.push(format!(
                     "{:.0}% of synthetic rows sit closer to training rows than to unseen rows (about 50% is expected).",
@@ -689,13 +741,18 @@ fn assess(
         ));
     }
 
-    if let Some(attribute) = attribute
-        && attribute.score < 0.5
+    if let Some((attribute, baseline)) = attribute
+        && attribute.cap_protection < baseline * 0.5
     {
         raise(Risk::Medium, &mut risk);
+        let compared_with = if holdout_distance.is_some() {
+            "unseen real rows give them"
+        } else {
+            "knowing how common each value is gives them. This may also just reflect real correlations"
+        };
         findings.push(format!(
-            "An attacker who knows some columns could guess the sensitive column more often than from random data (protection score {:.2}). This may also just reflect real correlations.",
-            attribute.score
+            "An attacker who knows some columns could guess the sensitive column from these rows far more often than {compared_with} (protection {:.2} against {baseline:.2}).",
+            attribute.cap_protection
         ));
     }
 
@@ -1018,6 +1075,248 @@ mod tests {
         assert_eq!(audit.risk, Risk::High, "{:?}", audit.findings);
     }
 
+    /// Rows of `train`, with numbers moved so slightly that no row is an exact copy. This
+    /// is what a model that memorized its training data looks like.
+    fn near_copies(train: &Table, rows: usize, seed: u64) -> Table {
+        let mut rng = SynthRng::new(seed);
+        let picks: Vec<usize> = (0..rows).map(|_| rng.below(train.nrows())).collect();
+        let columns = train
+            .take(&picks)
+            .columns()
+            .iter()
+            .map(|column| match &column.data {
+                ColumnData::Num(values) => Column::num(
+                    &column.name,
+                    values
+                        .iter()
+                        .map(|value| value.map(|number| number + 1e-6 * (1.0 + rng.uniform())))
+                        .collect(),
+                ),
+                _ => column.clone(),
+            })
+            .collect();
+        Table::new(columns).unwrap()
+    }
+
+    #[test]
+    fn near_copies_are_caught_when_the_training_data_is_large() {
+        // Far more training rows than the audit samples from generated rows, as with any
+        // real table. No row is an exact copy, so only distances can catch this.
+        let train = population(30_000, 1);
+        let holdout = population(6000, 2);
+        let copies = near_copies(&train, 3000, 3);
+        let audit = privacy_audit(
+            &train,
+            Some(&holdout),
+            &copies,
+            &audit_meta(),
+            &AuditOptions::default(),
+        )
+        .unwrap();
+        close(audit.exact_copy_rate, 0.0);
+        let share = audit
+            .holdout_distance
+            .as_ref()
+            .unwrap()
+            .closer_to_train_share;
+        assert!(share > 0.9, "share {share}");
+        assert_eq!(audit.risk, Risk::High, "{:?}", audit.findings);
+    }
+
+    #[test]
+    fn partly_memorized_rows_are_flagged() {
+        let train = population(30_000, 4);
+        let holdout = population(6000, 5);
+        let copies = near_copies(&train, 1500, 6);
+        let mut mixed = population(1500, 7);
+        mixed.append(&copies).unwrap();
+        let audit = privacy_audit(
+            &train,
+            Some(&holdout),
+            &mixed,
+            &audit_meta(),
+            &AuditOptions::default(),
+        )
+        .unwrap();
+        // Half the rows are memorized, so about three quarters are closer to training.
+        let share = audit
+            .holdout_distance
+            .as_ref()
+            .unwrap()
+            .closer_to_train_share;
+        assert!((share - 0.75).abs() < 0.1, "share {share}");
+        assert_ne!(audit.risk, Risk::Low, "{:?}", audit.findings);
+    }
+
+    #[test]
+    fn honest_rows_stay_near_one_half_at_any_split() {
+        // Correcting for unsampled rows amplifies noise, so this is the case that could
+        // raise a false alarm: a small holdout against a large training table.
+        for (train_rows, holdout_rows, seed) in [
+            (40_000, 2000, 10),
+            (30_000, 6000, 20),
+            (5000, 5000, 30),
+            (3000, 300, 40),
+        ] {
+            for offset in 0..4 {
+                let seed = seed + offset;
+                let train = population(train_rows, seed);
+                let holdout = population(holdout_rows, seed + 100);
+                let honest = population(2000, seed + 200);
+                let audit = privacy_audit(
+                    &train,
+                    Some(&holdout),
+                    &honest,
+                    &audit_meta(),
+                    &AuditOptions::default(),
+                )
+                .unwrap();
+                let flagged = audit
+                    .findings
+                    .iter()
+                    .any(|finding| finding.contains("closer to training"));
+                assert!(
+                    !flagged,
+                    "{train_rows}/{holdout_rows}: {:?}",
+                    audit.findings
+                );
+            }
+        }
+    }
+
+    /// A table where one value of `k` dominates, and nothing links `k` to anything.
+    fn lopsided(rows: usize, seed: u64) -> Table {
+        let mut rng = SynthRng::new(seed);
+        let a: Vec<Option<String>> = (0..rows)
+            .map(|_| Some(format!("a{}", rng.below(4))))
+            .collect();
+        let k: Vec<Option<String>> = (0..rows)
+            .map(|_| {
+                let value = if rng.bernoulli(0.9) {
+                    "usual".to_string()
+                } else {
+                    format!("rare{}", rng.below(30))
+                };
+                Some(value)
+            })
+            .collect();
+        Table::new(vec![Column::string("a", a), Column::string("k", k)]).unwrap()
+    }
+
+    fn lopsided_meta() -> TableMeta {
+        TableMeta {
+            columns: [
+                ("a".to_string(), ColumnMeta::categorical()),
+                ("k".to_string(), ColumnMeta::categorical()),
+            ]
+            .into_iter()
+            .collect(),
+            ..TableMeta::default()
+        }
+    }
+
+    #[test]
+    fn a_column_that_is_easy_to_guess_from_its_own_shares_is_not_a_finding() {
+        // Guessing the usual value is right 90% of the time for anyone, so these rows give
+        // nothing away, with or without a holdout.
+        let (train, holdout, fresh) = (lopsided(3000, 1), lopsided(1000, 2), lopsided(3000, 3));
+        for unseen in [Some(&holdout), None] {
+            let audit = privacy_audit(
+                &train,
+                unseen,
+                &fresh,
+                &lopsided_meta(),
+                &AuditOptions::default(),
+            )
+            .unwrap();
+            assert!(audit.attribute_disclosure.as_ref().unwrap().score < 0.5);
+            assert!(
+                !audit
+                    .findings
+                    .iter()
+                    .any(|finding| finding.contains("guess")),
+                "{:?}",
+                audit.findings
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_link_is_not_blamed_on_the_model_when_a_holdout_shows_it_too() {
+        // `k` is fully set by `a`, so real unseen rows give it away just as well.
+        let linked = |rows: usize, seed: u64| {
+            let mut rng = SynthRng::new(seed);
+            let picks: Vec<usize> = (0..rows).map(|_| rng.below(6)).collect();
+            Table::new(vec![
+                Column::string(
+                    "a",
+                    picks.iter().map(|pick| Some(format!("a{pick}"))).collect(),
+                ),
+                Column::string(
+                    "k",
+                    picks.iter().map(|pick| Some(format!("k{pick}"))).collect(),
+                ),
+            ])
+            .unwrap()
+        };
+        let (train, holdout, fresh) = (linked(2000, 1), linked(500, 2), linked(2000, 3));
+        let audit = privacy_audit(
+            &train,
+            Some(&holdout),
+            &fresh,
+            &lopsided_meta(),
+            &AuditOptions {
+                attribute_columns: Some((vec!["a".to_string()], vec!["k".to_string()])),
+                ..AuditOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !audit
+                .findings
+                .iter()
+                .any(|finding| finding.contains("guess")),
+            "{:?}",
+            audit.findings
+        );
+    }
+
+    #[test]
+    fn guessing_helped_by_copied_rows_is_a_finding() {
+        // Known details that nearly pin down one person, and sensitive values that nothing
+        // predicts, so unseen rows can't help. Rows copied from training reveal them.
+        let mut rng = SynthRng::new(9);
+        let mut rows = |count: usize| {
+            let ids: Vec<Option<String>> = (0..count)
+                .map(|_| Some(format!("p{}", rng.below(20_000))))
+                .collect();
+            let secrets: Vec<Option<String>> = (0..count)
+                .map(|_| Some(format!("s{}", rng.below(4))))
+                .collect();
+            Table::new(vec![Column::string("a", ids), Column::string("k", secrets)]).unwrap()
+        };
+        let (train, holdout) = (rows(800), rows(800));
+        let audit = privacy_audit(
+            &train,
+            Some(&holdout),
+            &train,
+            &lopsided_meta(),
+            &AuditOptions {
+                attribute_columns: Some((vec!["a".to_string()], vec!["k".to_string()])),
+                ..AuditOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|finding| finding.contains("guess")),
+            "{:?}",
+            audit.findings
+        );
+    }
+
     #[test]
     fn a_table_with_few_possible_rows_is_not_a_false_alarm() {
         // Two low-variety columns: nearly any row matches a real one by chance.
@@ -1107,7 +1406,7 @@ mod tests {
         let options = AuditOptions {
             max_rows: 100,
             seed: 5,
-            attribute_columns: None,
+            ..AuditOptions::default()
         };
         let run = |threads: usize| {
             rayon::ThreadPoolBuilder::new()

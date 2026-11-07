@@ -784,6 +784,415 @@ fn milestone_gate_a_sqlite_database_loads_with_its_keys_and_exports_with_them() 
     assert!(project.model.is_some());
 }
 
+/// Runs a project from loaded data to generated rows with the default model.
+fn train_and_generate(harness: &mut Harness<'static, SynthRouteApp>) {
+    click_station(harness, "Train");
+    click(harness, "Train model");
+    wait_for_work(harness);
+    notice_is_clear(harness);
+    click(harness, "Next: generate rows");
+    settle(harness);
+    click(harness, "Generate rows");
+    wait_for_work(harness);
+    notice_is_clear(harness);
+    settle(harness);
+}
+
+fn generated(harness: &Harness<'static, SynthRouteApp>) -> synthroute::Table {
+    let project = harness.state().project.as_ref().unwrap();
+    project
+        .synthetic
+        .as_ref()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn every_kind_of_rule_can_be_added_on_the_rules_screen_and_holds() {
+    use synthroute_app::screens::rules::{DraftRule, RuleKind};
+    let folder = clean_folder("rules");
+    let path = folder.join("parts.csv");
+    let mut text = String::from("a,b,low,mid,high,step,x,y,c1,c2,n\n");
+    for row in 0..400usize {
+        let base = (row % 50) as f64;
+        let hot = row % 3 == 0;
+        let pair = ["red,small", "blue,large", "green,small"][row % 3];
+        text.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{pair},{}\n",
+            base,
+            base + 3.0 + (row % 7) as f64,
+            base,
+            base + 2.0,
+            base + 5.0,
+            5 * (row % 20),
+            u8::from(hot),
+            u8::from(!hot),
+            1 + row % 9
+        ));
+    }
+    std::fs::write(&path, text).unwrap();
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    harness.state_mut().add_files(vec![path]);
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    {
+        let project = harness.state_mut().project.as_mut().unwrap();
+        let meta = project.metadata.tables.get_mut("parts").unwrap();
+        for name in ["a", "b", "low", "mid", "high", "step", "x", "y", "n"] {
+            meta.columns
+                .insert(name.to_string(), synthroute::ColumnMeta::numerical());
+        }
+        for name in ["c1", "c2"] {
+            meta.columns
+                .insert(name.to_string(), synthroute::ColumnMeta::categorical());
+        }
+        meta.primary_key = None;
+    }
+    click_station(&mut harness, "Rules");
+    let text = |value: &str| value.to_string();
+    for draft in [
+        DraftRule {
+            kind: RuleKind::Inequality,
+            first: text("a"),
+            second: text("b"),
+            ..DraftRule::default()
+        },
+        DraftRule {
+            kind: RuleKind::Range,
+            first: text("low"),
+            second: text("mid"),
+            third: text("high"),
+            ..DraftRule::default()
+        },
+        DraftRule {
+            kind: RuleKind::FixedIncrements,
+            first: text("step"),
+            number: text("5"),
+            ..DraftRule::default()
+        },
+        DraftRule {
+            kind: RuleKind::OneHot,
+            group: vec![text("x"), text("y")],
+            ..DraftRule::default()
+        },
+        DraftRule {
+            kind: RuleKind::FixedCombinations,
+            group: vec![text("c1"), text("c2")],
+            ..DraftRule::default()
+        },
+        DraftRule {
+            kind: RuleKind::Compare,
+            first: text("n"),
+            number: text("0"),
+            op_index: 3,
+            ..DraftRule::default()
+        },
+    ] {
+        harness.state_mut().project.as_mut().unwrap().draft_rule = draft;
+        settle(&mut harness);
+        click(&mut harness, "Add rule");
+        settle(&mut harness);
+    }
+    assert_eq!(harness.state().project.as_ref().unwrap().rule_count(), 6);
+    notice_is_clear(&harness);
+
+    train_and_generate(&mut harness);
+    let rows = generated(&harness);
+    let numbers = |name: &str| -> Vec<f64> {
+        rows.column(name)
+            .unwrap()
+            .data
+            .as_numbers()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+    let (a, b) = (numbers("a"), numbers("b"));
+    assert!(a.iter().zip(&b).all(|(a, b)| a <= b), "inequality");
+    let (low, mid, high) = (numbers("low"), numbers("mid"), numbers("high"));
+    for ((low, mid), high) in low.iter().zip(&mid).zip(&high) {
+        assert!(low <= mid && mid <= high, "range");
+    }
+    assert!(
+        numbers("step")
+            .iter()
+            .all(|v| (v / 5.0).fract().abs() < 1e-9),
+        "increments"
+    );
+    let (x, y) = (numbers("x"), numbers("y"));
+    assert!(
+        x.iter().zip(&y).all(|(x, y)| (x + y - 1.0).abs() < 1e-9),
+        "one-hot"
+    );
+    let pairs: std::collections::BTreeSet<(String, String)> = rows
+        .column("c1")
+        .unwrap()
+        .data
+        .as_labels()
+        .into_iter()
+        .flatten()
+        .zip(
+            rows.column("c2")
+                .unwrap()
+                .data
+                .as_labels()
+                .into_iter()
+                .flatten(),
+        )
+        .collect();
+    assert!(pairs.len() <= 3, "combinations: {pairs:?}");
+    assert!(numbers("n").iter().all(|n| *n >= 0.0), "compare");
+}
+
+#[test]
+fn fixed_values_limit_the_generated_rows_and_charts_follow() {
+    let folder = clean_folder("conditions");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try it with sample data");
+    wait_for_work(&mut harness);
+    click_station(&mut harness, "Train");
+    click(&mut harness, "Train model");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    click(&mut harness, "Next: generate rows");
+    settle(&mut harness);
+    harness.get_by_label("Fix some values");
+    {
+        let project = harness.state_mut().project.as_mut().unwrap();
+        project.generate.rows = 150;
+        project
+            .generate
+            .conditions
+            .push(synthroute_app::state::ConditionRow {
+                column: "plan".to_string(),
+                value: "member".to_string(),
+            });
+    }
+    settle(&mut harness);
+    click(&mut harness, "Generate rows");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    settle(&mut harness);
+    let rows = generated(&harness);
+    assert_eq!(rows.nrows(), 150);
+    let plans = rows.column("plan").unwrap().data.as_labels();
+    assert!(plans.iter().all(|plan| plan.as_deref() == Some("member")));
+
+    click(&mut harness, "See the scores");
+    settle(&mut harness);
+    harness.get_by_label("Compare a column");
+    harness.get_by_label("How columns link together");
+}
+
+#[test]
+fn shapes_and_encodings_set_per_column_reach_the_model() {
+    let folder = clean_folder("shapes");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try it with sample data");
+    wait_for_work(&mut harness);
+    click_station(&mut harness, "Train");
+    {
+        let project = harness.state_mut().project.as_mut().unwrap();
+        project.train.default_distribution = synthroute::DistributionKind::Uniform;
+        project
+            .train
+            .numerical_distributions
+            .entry("bike_rentals".to_string())
+            .or_default()
+            .insert("price".to_string(), synthroute::DistributionKind::Norm);
+        project
+            .train
+            .category_encodings
+            .entry("bike_rentals".to_string())
+            .or_default()
+            .insert("plan".to_string(), synthroute::CategoryEncoding::OneHot);
+    }
+    settle(&mut harness);
+    click(&mut harness, "Train model");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    settle(&mut harness);
+    harness.get_by_label_contains("What each column of bike_rentals learned");
+    let project = harness.state().project.as_ref().unwrap();
+    let synthroute_app::state::ModelHandle::Single(model) = &project.model.as_ref().unwrap().handle
+    else {
+        panic!("expected a single-table model");
+    };
+    let learned = model.learned_distributions().unwrap();
+    assert_eq!(learned["price"].distribution, "norm");
+    assert_eq!(learned["minutes"].distribution, "uniform");
+}
+
+#[test]
+fn metadata_files_and_every_export_write_what_the_screen_shows() {
+    let folder = clean_folder("exports");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try it with sample data");
+    wait_for_work(&mut harness);
+
+    click_station(&mut harness, "Schema");
+    harness.get_by_label("Save metadata file");
+    harness.get_by_label("Load metadata file");
+    let metadata_file = folder.join("metadata.json");
+    harness.state().export_metadata(&metadata_file).unwrap();
+    let saved = synthroute::Metadata::load(&metadata_file).unwrap();
+    assert_eq!(saved, harness.state().project.as_ref().unwrap().metadata);
+    // A changed file is what loads back.
+    let mut changed = saved.clone();
+    changed.tables.get_mut("bike_rentals").unwrap().primary_key = None;
+    changed.save(&metadata_file).unwrap();
+    harness.state_mut().import_metadata(&metadata_file).unwrap();
+    assert_eq!(harness.state().project.as_ref().unwrap().metadata, changed);
+    harness
+        .state_mut()
+        .import_metadata(&folder.join("missing.json"))
+        .unwrap_err();
+
+    train_and_generate(&mut harness);
+    harness.get_by_label("Save as SQLite");
+    let rows = generated(&harness);
+
+    let csv = folder.join("out.csv");
+    harness
+        .state()
+        .export_synthetic_table("bike_rentals", &csv)
+        .unwrap();
+    assert_eq!(
+        synthroute::Table::read_csv(&csv).unwrap().nrows(),
+        rows.nrows()
+    );
+
+    let database = folder.join("out.sqlite");
+    harness
+        .state()
+        .export_synthetic_database(&database)
+        .unwrap();
+    let read = synthroute_store::sqlite_io::read_database(&database).unwrap();
+    assert_eq!(read.data["bike_rentals"].nrows(), rows.nrows());
+
+    let model_file = folder.join("copy.srm");
+    harness.state().export_model(&model_file).unwrap();
+    assert!(
+        synthroute::Synthesizer::load(&model_file)
+            .unwrap()
+            .is_fitted()
+    );
+
+    let report_file = folder.join("report.json");
+    harness.state().export_report(&report_file).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_file).unwrap()).unwrap();
+    assert!(report.get("quality").is_some(), "{report}");
+    assert!(report.get("diagnostic").is_some(), "{report}");
+}
+
+#[test]
+fn sensitive_columns_get_fake_values_and_can_keep_their_repeats() {
+    let folder = clean_folder("pii");
+    let path = folder.join("people.csv");
+    let mut text = String::from("email,visits\n");
+    let emails = [
+        "ann@real.example",
+        "ben@real.example",
+        "cy@real.example",
+        "di@real.example",
+    ];
+    for row in 0..400 {
+        text.push_str(&format!("{},{}\n", emails[row % 4], row % 9));
+    }
+    std::fs::write(&path, text).unwrap();
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    harness.state_mut().add_files(vec![path]);
+    wait_for_work(&mut harness);
+    {
+        let project = harness.state_mut().project.as_mut().unwrap();
+        let meta = project.metadata.tables.get_mut("people").unwrap();
+        meta.columns.insert(
+            "email".to_string(),
+            serde_json::from_value(serde_json::json!({"sdtype": "email", "pii": true})).unwrap(),
+        );
+        project
+            .train
+            .pseudo_anonymized
+            .entry("people".to_string())
+            .or_default()
+            .insert("email".to_string());
+    }
+    click_station(&mut harness, "Train");
+    harness.get_by_label_contains("More settings");
+    train_and_generate(&mut harness);
+    let rows = generated(&harness);
+    let labels: Vec<String> = rows
+        .column("email")
+        .unwrap()
+        .data
+        .as_labels()
+        .into_iter()
+        .flatten()
+        .collect();
+    for real in emails {
+        assert!(!labels.iter().any(|label| label == real), "{real} leaked");
+    }
+    // Four real values map to four stable fakes, so repeats survive.
+    let distinct: std::collections::BTreeSet<&String> = labels.iter().collect();
+    assert_eq!(distinct.len(), 4, "{distinct:?}");
+}
+
+#[test]
+fn settings_are_remembered_and_set_a_new_project_s_seed() {
+    let folder = clean_folder("settings");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Settings");
+    settle(&mut harness);
+    harness.get_by_label("Worker threads");
+    harness.get_by_label("Starting seed");
+    harness.state_mut().settings.threads = 3;
+    harness.state_mut().settings.default_seed = 77;
+    harness.state_mut().save_settings();
+
+    let mut reopened = harness_for(new_app(&folder));
+    settle(&mut reopened);
+    assert_eq!(reopened.state().settings.threads, 3);
+    assert_eq!(reopened.state().settings.default_seed, 77);
+    reopened.state_mut().create_project("seeded").unwrap();
+    let project = reopened.state().project.as_ref().unwrap();
+    assert_eq!(project.train.seed, 77);
+    assert_eq!(project.generate.seed, 77);
+}
+
+/// The gate for the last milestone: every row of the feature matrix names a test that
+/// exists, and nothing is left pending.
+#[test]
+fn every_feature_matrix_row_names_a_real_test() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let matrix = std::fs::read_to_string(root.join("docs/feature-matrix.md")).unwrap();
+    let tests =
+        std::fs::read_to_string(root.join("crates/synthroute-app/tests/app_flows.rs")).unwrap();
+    let mut rows = 0;
+    for line in matrix.lines().filter(|line| line.starts_with('|')).skip(2) {
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        assert_eq!(cells.len(), 3, "{line}");
+        assert!(!cells[2].to_lowercase().contains("pending"), "{line}");
+        let name = cells[2].trim_matches('`');
+        assert!(
+            tests.contains(&format!("fn {name}()")),
+            "no test named {name}: {line}"
+        );
+        rows += 1;
+    }
+    assert!(rows >= 30, "only {rows} rows");
+}
+
 #[test]
 fn a_batch_the_pack_size_cannot_divide_blocks_training_and_says_why() {
     let folder = clean_folder("gan-bad");
