@@ -1,7 +1,7 @@
 //! Choose a model and train it.
 
 use egui::{RichText, Ui};
-use egui_plot::{Line, Plot, PlotPoints, log_grid_spacer};
+use egui_plot::{Legend, Line, Plot, PlotPoints, log_grid_spacer};
 use synthroute::{CategoryEncoding, DistributionKind, Sdtype};
 
 use crate::app::SynthRouteApp;
@@ -55,7 +55,12 @@ fn copula_settings(ui: &mut Ui, project: &mut Project) {
             .labelled_by(name.id);
     });
     let mut choose_table = None;
-    egui::CollapsingHeader::new("Set a shape or encoding per column").show(ui, |ui| {
+    let per_column = if model.uses_category_encodings() {
+        "Set a shape or encoding per column"
+    } else {
+        "Set a shape per column"
+    };
+    egui::CollapsingHeader::new(per_column).show(ui, |ui| {
         if names.len() > 1 {
             ui.horizontal_wrapped(|ui| {
                 for name in &names {
@@ -111,7 +116,7 @@ fn copula_settings(ui: &mut Ui, project: &mut Project) {
                             }
                         }
                         ui.end_row();
-                    } else if column.sdtype.is_discrete() {
+                    } else if column.sdtype.is_discrete() && model.uses_category_encodings() {
                         let column_name = ui.label(name);
                         let mut current = encodings
                             .get(name)
@@ -149,11 +154,24 @@ fn copula_settings(ui: &mut Ui, project: &mut Project) {
     }
 }
 
-/// Training loss by epoch: the same chart during training and after it.
-fn loss_chart(ui: &mut Ui, points: &[[f64; 2]], palette: &Palette) {
-    let line: PlotPoints<'static> = points.to_vec().into();
-    Plot::new("training-loss")
-        .height(180.0)
+/// A display name for a loss, from what training reports.
+fn loss_name(metric: &str) -> String {
+    match metric {
+        "generator loss" => "Generator".to_string(),
+        "discriminator loss" => "Discriminator".to_string(),
+        "loss" => "Loss".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Losses by epoch: the same chart during training and after it. The generator takes the
+/// route color, since it's what makes the synthetic rows.
+fn loss_chart(ui: &mut Ui, series: &[(String, Vec<[f64; 2]>)], palette: &Palette) {
+    let mut plot = Plot::new("training-loss");
+    if series.len() > 1 {
+        plot = plot.legend(Legend::default());
+    }
+    plot.height(180.0)
         .allow_drag(false)
         .allow_zoom(false)
         .allow_scroll(false)
@@ -165,8 +183,103 @@ fn loss_chart(ui: &mut Ui, points: &[[f64; 2]], palette: &Palette) {
         // tight to label, and no multiple of 100 inside it. Powers of 5 leave no such gap.
         .y_grid_spacer(log_grid_spacer(5))
         .show(ui, |plot| {
-            plot.line(Line::new("Loss", line).color(palette.route).width(2.0));
+            for (name, points) in series {
+                let color = if name == "Discriminator" {
+                    palette.muted
+                } else {
+                    palette.route
+                };
+                let line: PlotPoints<'static> = points.clone().into();
+                plot.line(Line::new(name.clone(), line).color(color).width(2.0));
+            }
         });
+}
+
+/// One labeled row of a settings grid.
+fn setting_row(ui: &mut Ui, name: &str, add: &mut dyn FnMut(&mut Ui) -> egui::Response) {
+    let label = ui.label(name);
+    add(ui).labelled_by(label.id);
+    ui.end_row();
+}
+
+fn ctgan_settings(ui: &mut Ui, project: &mut Project) {
+    let ctgan = &mut project.train.ctgan;
+    ui.horizontal(|ui| {
+        labeled(ui, "Epochs", |ui| {
+            ui.add(egui::DragValue::new(&mut ctgan.epochs).range(1..=100_000))
+        });
+        muted(
+            ui,
+            "Passes through the data. More can learn finer patterns, and take longer.",
+        );
+    });
+    egui::CollapsingHeader::new("Network settings").show(ui, |ui| {
+        ui.checkbox(
+            &mut ctgan.log_frequency,
+            "Give rare categories extra training",
+        );
+        egui::Grid::new("ctgan-settings")
+            .num_columns(2)
+            .spacing([18.0, 4.0])
+            .show(ui, |ui| {
+                setting_row(ui, "Batch size", &mut |ui| {
+                    ui.add(egui::DragValue::new(&mut ctgan.batch_size).range(2..=1_000_000))
+                });
+                setting_row(ui, "Pack size", &mut |ui| {
+                    ui.add(egui::DragValue::new(&mut ctgan.pac).range(1..=100))
+                });
+                setting_row(ui, "Noise size", &mut |ui| {
+                    ui.add(egui::DragValue::new(&mut ctgan.embedding_dim).range(1..=4096))
+                });
+                setting_row(ui, "Generator layers", &mut |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctgan.generator_layers)
+                            .desired_width(120.0),
+                    )
+                });
+                setting_row(ui, "Discriminator layers", &mut |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctgan.discriminator_layers)
+                            .desired_width(120.0),
+                    )
+                });
+                setting_row(ui, "Discriminator steps", &mut |ui| {
+                    ui.add(egui::DragValue::new(&mut ctgan.discriminator_steps).range(1..=20))
+                });
+                setting_row(ui, "Generator learning rate", &mut |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut ctgan.generator_learning_rate)
+                            .speed(1e-5)
+                            .range(1e-6..=1.0)
+                            .max_decimals(6),
+                    )
+                });
+                setting_row(ui, "Discriminator learning rate", &mut |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut ctgan.discriminator_learning_rate)
+                            .speed(1e-5)
+                            .range(1e-6..=1.0)
+                            .max_decimals(6),
+                    )
+                });
+                setting_row(ui, "Generator weight decay", &mut |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut ctgan.generator_decay)
+                            .speed(1e-6)
+                            .range(0.0..=1.0)
+                            .max_decimals(7),
+                    )
+                });
+                setting_row(ui, "Discriminator weight decay", &mut |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut ctgan.discriminator_decay)
+                            .speed(1e-6)
+                            .range(0.0..=1.0)
+                            .max_decimals(7),
+                    )
+                });
+            });
+    });
 }
 
 fn tvae_settings(ui: &mut Ui, project: &mut Project) {
@@ -185,12 +298,7 @@ fn tvae_settings(ui: &mut Ui, project: &mut Project) {
             .num_columns(2)
             .spacing([18.0, 4.0])
             .show(ui, |ui| {
-                let row =
-                    |ui: &mut Ui, name: &str, add: &mut dyn FnMut(&mut Ui) -> egui::Response| {
-                        let label = ui.label(name);
-                        add(ui).labelled_by(label.id);
-                        ui.end_row();
-                    };
+                let row = setting_row;
                 row(ui, "Batch size", &mut |ui| {
                     ui.add(egui::DragValue::new(&mut tvae.batch_size).range(1..=1_000_000))
                 });
@@ -349,21 +457,38 @@ fn current_model_section(ui: &mut Ui, project: &Project, export: &mut bool) {
     if ui.button("Save a copy of the model").clicked() {
         *export = true;
     }
-    if let ModelHandle::Single(synthesizer) = &model.handle
-        && !synthesizer.loss_history().is_empty()
-    {
-        let points: Vec<[f64; 2]> = synthesizer
+    if let ModelHandle::Single(synthesizer) = &model.handle {
+        let series: Vec<(String, Vec<[f64; 2]>)> = synthesizer
             .loss_history()
-            .iter()
-            .enumerate()
-            .map(|(epoch, loss)| [epoch as f64, *loss])
+            .into_iter()
+            .map(|series| {
+                let points = series
+                    .values
+                    .iter()
+                    .enumerate()
+                    .map(|(epoch, loss)| [epoch as f64, *loss])
+                    .collect();
+                (series.name.to_string(), points)
+            })
             .collect();
-        ui.add_space(4.0);
-        ui.label(format!(
-            "Training loss, ending at {:.2}. Lower is better, and a line that's still falling means more epochs could help.",
-            points.last().map_or(0.0, |point| point[1])
-        ));
-        loss_chart(ui, &points, &palette);
+        match series.as_slice() {
+            [] => {}
+            [(_, points)] => {
+                ui.add_space(4.0);
+                ui.label(format!(
+                    "Training loss, ending at {:.2}. Lower is better, and a line that's still falling means more epochs could help.",
+                    points.last().map_or(0.0, |point| point[1])
+                ));
+                loss_chart(ui, &series, &palette);
+            }
+            _ => {
+                ui.add_space(4.0);
+                ui.label(
+                    "Training losses. These two networks compete, so look for the lines to settle, not to keep falling.",
+                );
+                loss_chart(ui, &series, &palette);
+            }
+        }
     }
     let active = project.active_table_name().unwrap_or_default();
     let learned = match &model.handle {
@@ -410,10 +535,17 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
     );
     let blocker = app.training_blocker();
     let palette = Palette::of(ui.ctx());
-    let running_loss = app
+    let running_loss: Vec<(String, Vec<[f64; 2]>)> = app
         .job
         .as_ref()
-        .and_then(|job| job.metrics.get("loss").cloned());
+        .map(|job| {
+            job.metrics
+                .iter()
+                .filter(|(name, _)| name.ends_with("loss"))
+                .map(|(name, points)| (loss_name(name), points.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
     let Some(project) = app.project.as_mut() else {
         return;
     };
@@ -426,9 +558,9 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
         return;
     }
     project.settle_model_choice();
-    if let Some(job) = &running_loss {
+    if !running_loss.is_empty() {
         section(ui, "Training");
-        loss_chart(ui, job, &palette);
+        loss_chart(ui, &running_loss, &palette);
     }
     if let Some(blocker) = &blocker {
         message(ui, Tone::Warn, blocker);
@@ -455,10 +587,14 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
         });
     }
     ui.add_space(4.0);
-    if project.train.model == ModelChoice::Tvae {
-        tvae_settings(ui, project);
-    } else {
-        copula_settings(ui, project);
+    match project.train.model {
+        ModelChoice::Tvae => tvae_settings(ui, project),
+        ModelChoice::Ctgan => ctgan_settings(ui, project),
+        ModelChoice::CopulaGan => {
+            ctgan_settings(ui, project);
+            copula_settings(ui, project);
+        }
+        ModelChoice::GaussianCopula | ModelChoice::MultiTable => copula_settings(ui, project),
     }
     egui::CollapsingHeader::new("More settings")
         .default_open(false)

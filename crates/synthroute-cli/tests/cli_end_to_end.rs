@@ -64,33 +64,35 @@ fn write_bookings(path: &Path, rows: usize) {
 }
 
 #[test]
-fn a_neural_model_trains_and_samples_from_the_command_line() {
-    let folder = TempFolder::new("tvae");
-    let data = folder.path("bookings.csv");
-    write_bookings(Path::new(&data), 200);
-    let metadata = folder.path("metadata.json");
-    let model = folder.path("model.srm");
-    let out = folder.path("out.csv");
-    run_ok(&["--quiet", "detect", &data, "--output", &metadata]);
-    let fitted = run_ok(&[
-        "--quiet",
-        "fit",
-        &data,
-        "--metadata",
-        &metadata,
-        "--output",
-        &model,
-        "--model",
-        "tvae",
-        "--epochs",
-        "3",
-    ]);
-    assert!(fitted.contains("Trained on 200 rows"), "{fitted}");
-    run_ok(&[
-        "--quiet", "sample", &model, "--rows", "50", "--output", &out,
-    ]);
-    let written = std::fs::read_to_string(&out).unwrap();
-    assert_eq!(written.lines().count(), 51);
+fn neural_models_train_and_sample_from_the_command_line() {
+    for name in ["tvae", "ctgan", "copula_gan"] {
+        let folder = TempFolder::new(&format!("neural-{name}"));
+        let data = folder.path("bookings.csv");
+        write_bookings(Path::new(&data), 200);
+        let metadata = folder.path("metadata.json");
+        let model = folder.path("model.srm");
+        let out = folder.path("out.csv");
+        run_ok(&["--quiet", "detect", &data, "--output", &metadata]);
+        let fitted = run_ok(&[
+            "--quiet",
+            "fit",
+            &data,
+            "--metadata",
+            &metadata,
+            "--output",
+            &model,
+            "--model",
+            name,
+            "--epochs",
+            "2",
+        ]);
+        assert!(fitted.contains("Trained on 200 rows"), "{name}: {fitted}");
+        run_ok(&[
+            "--quiet", "sample", &model, "--rows", "50", "--output", &out,
+        ]);
+        let written = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(written.lines().count(), 51, "{name}");
+    }
 }
 
 #[test]

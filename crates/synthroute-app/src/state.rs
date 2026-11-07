@@ -10,9 +10,9 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use synthroute::{
-    CategoryEncoding, CommonOptions, Constraint, Dataset, DistributionKind, GaussianCopulaConfig,
-    HmaConfig, Metadata, ModelConfig, MultiSynthesizer, RuleSuggestion, Synthesizer, Table,
-    TvaeConfig,
+    CategoryEncoding, CommonOptions, Constraint, CopulaGanConfig, CtganConfig, Dataset,
+    DistributionKind, GaussianCopulaConfig, HmaConfig, Metadata, ModelConfig, MultiSynthesizer,
+    RuleSuggestion, Synthesizer, Table, TvaeConfig,
 };
 use synthroute_core::pii_radar::PiiFinding;
 use synthroute_eval::{
@@ -106,6 +106,8 @@ pub enum ModelChoice {
     GaussianCopula,
     MultiTable,
     Tvae,
+    Ctgan,
+    CopulaGan,
 }
 
 impl ModelChoice {
@@ -114,7 +116,12 @@ impl ModelChoice {
         if tables > 1 {
             &[ModelChoice::MultiTable]
         } else {
-            &[ModelChoice::GaussianCopula, ModelChoice::Tvae]
+            &[
+                ModelChoice::GaussianCopula,
+                ModelChoice::Tvae,
+                ModelChoice::Ctgan,
+                ModelChoice::CopulaGan,
+            ]
         }
     }
 
@@ -123,6 +130,8 @@ impl ModelChoice {
             ModelChoice::GaussianCopula => "Gaussian copula",
             ModelChoice::MultiTable => "Linked tables (HMA)",
             ModelChoice::Tvae => "TVAE",
+            ModelChoice::Ctgan => "CTGAN",
+            ModelChoice::CopulaGan => "CopulaGAN (experimental)",
         }
     }
 
@@ -138,6 +147,12 @@ impl ModelChoice {
             ModelChoice::Tvae => {
                 "A neural network. It can learn patterns a straight line can't, such as a category with its own peak in a number, and it takes longer to train: seconds for small tables, many minutes for large ones."
             }
+            ModelChoice::Ctgan => {
+                "Two neural networks that compete: one makes rows and the other spots fakes. It's good with rare categories and many-peaked numbers, and it's usually the slowest to train."
+            }
+            ModelChoice::CopulaGan => {
+                "CTGAN, after first reshaping each number through its own learned distribution. Experimental, so compare it against CTGAN before relying on it."
+            }
         }
     }
 
@@ -149,6 +164,19 @@ impl ModelChoice {
     /// Whether this model learns a kernel density shape.
     pub fn allows_kernel_density(self) -> bool {
         self != ModelChoice::MultiTable
+    }
+
+    /// Whether this model learns a distribution for each number.
+    pub fn uses_column_shapes(self) -> bool {
+        matches!(
+            self,
+            ModelChoice::GaussianCopula | ModelChoice::MultiTable | ModelChoice::CopulaGan
+        )
+    }
+
+    /// Whether this model offers a choice of how to encode categories.
+    pub fn uses_category_encodings(self) -> bool {
+        matches!(self, ModelChoice::GaussianCopula | ModelChoice::MultiTable)
     }
 }
 
@@ -172,23 +200,64 @@ pub struct TvaeSettings {
 impl Default for TvaeSettings {
     fn default() -> Self {
         let defaults = TvaeConfig::default();
-        let text = |sizes: &[usize]| {
-            sizes
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
         Self {
             epochs: defaults.epochs,
             batch_size: defaults.batch_size,
             latent_size: defaults.latent_size,
-            encoder_layers: text(&defaults.encoder_layers),
-            decoder_layers: text(&defaults.decoder_layers),
+            encoder_layers: layers_text(&defaults.encoder_layers),
+            decoder_layers: layers_text(&defaults.decoder_layers),
             learning_rate: defaults.learning_rate,
             l2scale: defaults.l2scale,
             loss_factor: defaults.loss_factor,
             enforce_rounding: defaults.common.enforce_rounding,
+        }
+    }
+}
+
+/// CTGAN's settings on the Train screen, which CopulaGAN shares.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CtganSettings {
+    pub epochs: usize,
+    pub batch_size: usize,
+    pub pac: usize,
+    pub embedding_dim: usize,
+    /// Layer sizes, as typed: numbers separated by commas.
+    pub generator_layers: String,
+    pub discriminator_layers: String,
+    pub generator_learning_rate: f64,
+    pub discriminator_learning_rate: f64,
+    pub generator_decay: f64,
+    pub discriminator_decay: f64,
+    pub discriminator_steps: usize,
+    pub log_frequency: bool,
+}
+
+/// Layer sizes as text, for a settings field.
+fn layers_text(sizes: &[usize]) -> String {
+    sizes
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl Default for CtganSettings {
+    fn default() -> Self {
+        let defaults = CtganConfig::default();
+        Self {
+            epochs: defaults.epochs,
+            batch_size: defaults.batch_size,
+            pac: defaults.pac,
+            embedding_dim: defaults.embedding_dim,
+            generator_layers: layers_text(&defaults.generator_layers),
+            discriminator_layers: layers_text(&defaults.discriminator_layers),
+            generator_learning_rate: defaults.generator_learning_rate,
+            discriminator_learning_rate: defaults.discriminator_learning_rate,
+            generator_decay: defaults.generator_decay,
+            discriminator_decay: defaults.discriminator_decay,
+            discriminator_steps: defaults.discriminator_steps,
+            log_frequency: defaults.log_frequency,
         }
     }
 }
@@ -224,6 +293,7 @@ pub struct TrainSettings {
     pub share_child_correlation: bool,
     pub max_extended_columns: usize,
     pub tvae: TvaeSettings,
+    pub ctgan: CtganSettings,
 }
 
 impl Default for TrainSettings {
@@ -242,6 +312,7 @@ impl Default for TrainSettings {
             share_child_correlation: false,
             max_extended_columns: HmaConfig::default().max_extended_columns,
             tvae: TvaeSettings::default(),
+            ctgan: CtganSettings::default(),
         }
     }
 }
@@ -249,20 +320,55 @@ impl Default for TrainSettings {
 impl TrainSettings {
     /// What stops these settings from training, if anything.
     pub fn problem(&self) -> Option<String> {
-        if self.model != ModelChoice::Tvae {
-            return None;
-        }
-        for (name, text) in [
-            ("Encoder layers", &self.tvae.encoder_layers),
-            ("Decoder layers", &self.tvae.decoder_layers),
-        ] {
+        let layers = match self.model {
+            ModelChoice::Tvae => vec![
+                ("Encoder layers", &self.tvae.encoder_layers),
+                ("Decoder layers", &self.tvae.decoder_layers),
+            ],
+            ModelChoice::Ctgan | ModelChoice::CopulaGan => vec![
+                ("Generator layers", &self.ctgan.generator_layers),
+                ("Discriminator layers", &self.ctgan.discriminator_layers),
+            ],
+            _ => return None,
+        };
+        for (name, text) in layers {
             if parse_layers(text).is_none() {
                 return Some(format!(
                     "{name} must be whole numbers above 0, separated by commas, like 128, 128."
                 ));
             }
         }
+        if self.model != ModelChoice::Tvae {
+            let (batch, pack) = (self.ctgan.batch_size, self.ctgan.pac.max(1));
+            if batch == 0 || !batch.is_multiple_of(2) || !batch.is_multiple_of(pack) {
+                return Some(format!(
+                    "The batch size must be even and divisible by the pack size, {pack}."
+                ));
+            }
+        }
         None
+    }
+
+    fn ctgan_config(&self, table: &str) -> CtganConfig {
+        let ctgan = &self.ctgan;
+        let defaults = CtganConfig::default();
+        CtganConfig {
+            common: self.common_options(table, self.enforce_rounding),
+            epochs: ctgan.epochs,
+            batch_size: ctgan.batch_size,
+            pac: ctgan.pac,
+            embedding_dim: ctgan.embedding_dim,
+            generator_layers: parse_layers(&ctgan.generator_layers)
+                .unwrap_or(defaults.generator_layers),
+            discriminator_layers: parse_layers(&ctgan.discriminator_layers)
+                .unwrap_or(defaults.discriminator_layers),
+            generator_learning_rate: ctgan.generator_learning_rate,
+            discriminator_learning_rate: ctgan.discriminator_learning_rate,
+            generator_decay: ctgan.generator_decay,
+            discriminator_decay: ctgan.discriminator_decay,
+            discriminator_steps: ctgan.discriminator_steps,
+            log_frequency: ctgan.log_frequency,
+        }
     }
 
     fn common_options(&self, table: &str, enforce_rounding: bool) -> CommonOptions {
@@ -320,6 +426,16 @@ impl TrainSettings {
     pub fn model_config(&self, table: &str) -> ModelConfig {
         match self.model {
             ModelChoice::Tvae => ModelConfig::Tvae(self.tvae_config(table)),
+            ModelChoice::Ctgan => ModelConfig::Ctgan(self.ctgan_config(table)),
+            ModelChoice::CopulaGan => ModelConfig::CopulaGan(CopulaGanConfig {
+                ctgan: self.ctgan_config(table),
+                default_distribution: self.default_distribution,
+                numerical_distributions: self
+                    .numerical_distributions
+                    .get(table)
+                    .cloned()
+                    .unwrap_or_default(),
+            }),
             _ => ModelConfig::GaussianCopula(self.table_config(table)),
         }
     }

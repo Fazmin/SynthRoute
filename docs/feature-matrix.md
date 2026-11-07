@@ -13,6 +13,7 @@ Every library capability, where it appears in the app, and the test that covers 
 | Predefined rules | Rules | Pending at milestone 11 |
 | Gaussian copula | Train | `milestone_gate_the_whole_route_works_in_both_themes` |
 | TVAE, with a live loss chart | Train | `milestone_gate_a_neural_model_trains_from_the_app` |
+| CTGAN and CopulaGAN | Train | `milestone_gate_gan_models_train_from_the_app` |
 | Save and load models | Train, reopening a project | `a_project_reopens_with_its_schema_rules_model_and_rows` |
 | Linked tables (HMA) | Data, Schema, Train, Generate, Evaluate | `milestone_gate_linked_tables_work_from_start_to_finish` |
 | Sampling | Generate | `milestone_gate_the_whole_route_works_in_both_themes` |
@@ -24,6 +25,8 @@ Every library capability, where it appears in the app, and the test that covers 
 **Library only, by design:**
 
 - Custom rules written in Rust (`CustomConstraint`). They're code, so the app offers comparison rules instead, which cover the same simple cases.
+
+**Measured training time,** on an Apple M4 Pro with 100,000 rows and 20 columns, at the documented 300 epochs. TVAE took about 3 minutes and CTGAN about 12 on 4 threads, and 5 and 23 minutes on one. CTGAN gains nothing past 4 threads. Wider tables take longer.
 
 **Known gaps:**
 

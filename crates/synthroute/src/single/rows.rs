@@ -5,6 +5,7 @@ use ndarray::Array2;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use synthroute_core::{Result, SynthError, SynthRng};
+use synthroute_nn::{Tape, Var};
 use synthroute_stats::MixtureOptions;
 
 use crate::processor::{Encoded, EncodedColumn, EncodedKind};
@@ -204,6 +205,104 @@ impl RowLayout {
     }
 }
 
+/// Generated rows used to calibrate category shares, and the steps to do it.
+pub(crate) const CALIBRATION_ROWS: usize = 20_000;
+const CALIBRATION_STEPS: usize = 100;
+/// Close enough to every target share to stop.
+const CALIBRATION_TOLERANCE: f64 = 0.001;
+/// The step at which calibration's step size has halved.
+const CALIBRATION_HALVING: f64 = 10.0;
+
+/// Finds, for each column, what to add to each category's log probability before choosing
+/// the most likely, so that generated shares match the data's. Choosing the most likely
+/// keeps a row's columns consistent with each other, but on its own it favors common
+/// categories. This is prior correction (Saerens et al. 2002): moving a category's decision
+/// threshold changes how often it's chosen, without retraining (decision D-039).
+///
+/// `output` holds a model's raw outputs for [`CALIBRATION_ROWS`] generated rows.
+pub(crate) fn calibrate_offsets(
+    layout: &RowLayout,
+    data: &Array2<f32>,
+    tape: &mut Tape<f32>,
+    output: Var,
+) -> Vec<Vec<f32>> {
+    // Shares in the data, kept above zero so the update stays finite.
+    let floor = 0.5 / data.nrows().max(1) as f64;
+    layout
+        .spans()
+        .iter()
+        .map(|span| {
+            let (start, count) = match span {
+                Span::Continuous {
+                    start, normalizer, ..
+                } => (start + 1, normalizer.components()),
+                Span::Discrete {
+                    start, categories, ..
+                } => (*start, *categories),
+            };
+            let target: Vec<f64> = (0..count)
+                .map(|category| {
+                    let total: f64 = data
+                        .column(start + category)
+                        .iter()
+                        .map(|value| f64::from(*value))
+                        .sum();
+                    (total / data.nrows().max(1) as f64).max(floor)
+                })
+                .collect();
+            let logits = tape.narrow(output, start, count);
+            let logs = tape.log_softmax(logits);
+            solve_offsets(tape.value(logs), &target)
+        })
+        .collect()
+}
+
+/// The category with the highest adjusted log probability.
+pub(crate) fn most_likely(logs: impl Iterator<Item = f32>, offsets: &[f32]) -> usize {
+    let mut best = (0, f32::NEG_INFINITY);
+    for (index, (log, offset)) in logs.zip(offsets).enumerate() {
+        let adjusted = log + offset;
+        if adjusted > best.1 {
+            best = (index, adjusted);
+        }
+    }
+    best.0
+}
+
+/// Finds offsets so that the most likely categories have the target shares. Moves each
+/// offset by the log of how far its share is from its target. Steps are bounded and
+/// shrink over time, since categories compete for the same rows and larger steps swing
+/// between them. It returns the best offsets seen, measured by the largest share error.
+fn solve_offsets(logs: &Array2<f32>, target: &[f64]) -> Vec<f32> {
+    let rows = logs.nrows().max(1) as f64;
+    let mut offsets = vec![0.0f32; target.len()];
+    let mut best = (offsets.clone(), f64::INFINITY);
+    let mut counts = vec![0usize; target.len()];
+    for step in 0..CALIBRATION_STEPS {
+        counts.iter_mut().for_each(|count| *count = 0);
+        for row in logs.rows() {
+            counts[most_likely(row.iter().copied(), &offsets)] += 1;
+        }
+        let error = counts
+            .iter()
+            .zip(target)
+            .map(|(count, wanted)| (*count as f64 / rows - wanted).abs())
+            .fold(0.0, f64::max);
+        if error < best.1 {
+            best = (offsets.clone(), error);
+        }
+        if error < CALIBRATION_TOLERANCE {
+            break;
+        }
+        let rate = 1.0 / (1.0 + step as f64 / CALIBRATION_HALVING);
+        for ((offset, count), wanted) in offsets.iter_mut().zip(&counts).zip(target) {
+            let share = (*count as f64 / rows).max(0.25 / rows);
+            *offset += (rate * (wanted / share).ln().clamp(-1.0, 1.0)) as f32;
+        }
+    }
+    best.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +424,70 @@ mod tests {
             message.contains("'note'") && message.contains("Gaussian copula"),
             "{message}"
         );
+    }
+
+    /// Log probabilities for rows spread along a line, so categories overlap as they do
+    /// in a real decoder's output.
+    fn overlapping_logs(rows: usize, categories: usize, seed: u64) -> Array2<f32> {
+        let mut rng = SynthRng::new(seed);
+        let mut logs = Array2::<f32>::zeros((rows, categories));
+        for mut row in logs.rows_mut() {
+            let place = rng.uniform() * categories as f64;
+            let scores: Vec<f64> = (0..categories)
+                .map(|category| -(place - category as f64 - 0.5).powi(2))
+                .collect();
+            let total: f64 = scores.iter().map(|score| score.exp()).sum();
+            for (slot, score) in row.iter_mut().zip(&scores) {
+                *slot = (score - total.ln()) as f32;
+            }
+        }
+        logs
+    }
+
+    fn shares_of(logs: &Array2<f32>, offsets: &[f32]) -> Vec<f64> {
+        let mut counts = vec![0.0; offsets.len()];
+        for row in logs.rows() {
+            counts[most_likely(row.iter().copied(), offsets)] += 1.0;
+        }
+        counts
+            .iter()
+            .map(|count| count / logs.nrows() as f64)
+            .collect()
+    }
+
+    #[test]
+    fn calibration_reaches_target_shares_including_rare_ones() {
+        let logs = overlapping_logs(20_000, 4, 3);
+        let target = [0.02, 0.48, 0.3, 0.2];
+        let offsets = solve_offsets(&logs, &target);
+        for (share, wanted) in shares_of(&logs, &offsets).iter().zip(&target) {
+            assert!((share - wanted).abs() < 0.005, "{share} against {wanted}");
+        }
+    }
+
+    #[test]
+    fn calibration_keeps_every_level_of_a_many_level_category() {
+        // The earlier solver took large steps and knocked levels out for good.
+        let logs = overlapping_logs(20_000, 12, 4);
+        let target = vec![1.0 / 12.0; 12];
+        let offsets = solve_offsets(&logs, &target);
+        for share in shares_of(&logs, &offsets) {
+            assert!((share - 1.0 / 12.0).abs() < 0.01, "{share}");
+        }
+    }
+
+    #[test]
+    fn calibration_changes_nothing_when_shares_already_match() {
+        let logs = overlapping_logs(20_000, 3, 5);
+        let current = shares_of(&logs, &[0.0; 3]);
+        let offsets = solve_offsets(&logs, &current);
+        assert_eq!(offsets, vec![0.0; 3]);
+    }
+
+    #[test]
+    fn the_most_likely_category_follows_its_offset() {
+        let logs = [0.6f32.ln(), 0.4f32.ln()];
+        assert_eq!(most_likely(logs.iter().copied(), &[0.0, 0.0]), 0);
+        assert_eq!(most_likely(logs.iter().copied(), &[0.0, 1.0]), 1);
     }
 }

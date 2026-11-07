@@ -7,9 +7,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use synthroute::{
-    ColumnMeta, Condition, Constraint, DistributionKind, GaussianCopulaConfig, HmaConfig, Job,
-    Metadata, ModelConfig, ModelKind, MultiSynthesizer, RuleFinderOptions, SampleOptions,
-    SynthError, Synthesizer, Table, TvaeConfig, find_rules, model_kind,
+    ColumnMeta, Condition, Constraint, CopulaGanConfig, CtganConfig, DistributionKind,
+    GaussianCopulaConfig, HmaConfig, Job, Metadata, ModelConfig, ModelKind, MultiSynthesizer,
+    RuleFinderOptions, SampleOptions, SynthError, Synthesizer, Table, TvaeConfig, find_rules,
+    model_kind,
 };
 use synthroute_core::pii_radar::{ScanOptions, scan_against_metadata, scan_table};
 use synthroute_core::{Dataset, JobEvent};
@@ -90,7 +91,7 @@ enum Command {
         /// Full model settings as JSON. Takes priority over the options below.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// The single-table model: gaussian_copula or tvae.
+        /// The single-table model: gaussian_copula, tvae, ctgan or copula_gan.
         #[arg(long, default_value = "gaussian_copula")]
         model: String,
         /// Default distribution for the Gaussian copula.
@@ -447,6 +448,14 @@ struct ModelOptions {
 }
 
 impl ModelOptions {
+    fn ctgan_config(&self) -> CtganConfig {
+        let defaults = CtganConfig::default();
+        CtganConfig {
+            epochs: self.epochs.unwrap_or(defaults.epochs),
+            ..defaults
+        }
+    }
+
     fn config(&self) -> CliResult<ModelConfig> {
         match self.model.as_str() {
             "gaussian_copula" => {
@@ -468,8 +477,14 @@ impl ModelOptions {
                     ..defaults
                 }))
             }
+            "ctgan" => Ok(ModelConfig::Ctgan(self.ctgan_config())),
+            "copula_gan" => Ok(ModelConfig::CopulaGan(CopulaGanConfig {
+                ctgan: self.ctgan_config(),
+                default_distribution: DistributionKind::parse(&self.distribution)?,
+                ..CopulaGanConfig::default()
+            })),
             other => Err(SynthError::Config(format!(
-                "unknown model '{other}'. Use gaussian_copula or tvae."
+                "unknown model '{other}'. Use gaussian_copula, tvae, ctgan or copula_gan."
             ))),
         }
     }

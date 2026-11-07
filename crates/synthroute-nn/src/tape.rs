@@ -36,9 +36,9 @@ impl Real for f64 {
     }
 }
 
-/// Rows per chunk of a parallel matrix product. Fixed, so the arithmetic for each
-/// output element is the same however many threads run.
-const CHUNK_ROWS: usize = 64;
+/// Rows or columns per chunk of a parallel matrix product. Fixed, so the arithmetic for
+/// each output element is the same however many threads run.
+const CHUNK_SIZE: usize = 64;
 /// Below this many multiplications, threads cost more than they save. The choice
 /// depends only on the shape, so it can't make results vary.
 const PARALLEL_WORK: usize = 1 << 20;
@@ -50,13 +50,25 @@ pub fn matmul<F: Real>(a: ArrayView2<F>, b: ArrayView2<F>) -> Array2<F> {
         general_mat_mul(F::one(), &a, &b, F::zero(), &mut out);
         return out;
     }
-    let pieces: Vec<_> = out
-        .axis_chunks_iter_mut(Axis(0), CHUNK_ROWS)
-        .zip(a.axis_chunks_iter(Axis(0), CHUNK_ROWS))
-        .collect();
-    pieces.into_par_iter().for_each(|(mut part, rows)| {
-        general_mat_mul(F::one(), &rows, &b, F::zero(), &mut part);
-    });
+    // Splits along whichever side is longer. A critic's batch has few rows and very wide
+    // ones, and splitting by rows would leave that work on one thread.
+    if a.nrows() >= b.ncols() {
+        let pieces: Vec<_> = out
+            .axis_chunks_iter_mut(Axis(0), CHUNK_SIZE)
+            .zip(a.axis_chunks_iter(Axis(0), CHUNK_SIZE))
+            .collect();
+        pieces.into_par_iter().for_each(|(mut part, rows)| {
+            general_mat_mul(F::one(), &rows, &b, F::zero(), &mut part);
+        });
+    } else {
+        let pieces: Vec<_> = out
+            .axis_chunks_iter_mut(Axis(1), CHUNK_SIZE)
+            .zip(b.axis_chunks_iter(Axis(1), CHUNK_SIZE))
+            .collect();
+        pieces.into_par_iter().for_each(|(mut part, columns)| {
+            general_mat_mul(F::one(), &a, &columns, F::zero(), &mut part);
+        });
+    }
     out
 }
 
@@ -800,6 +812,8 @@ mod tests {
             (63, 40, 7),
             (65, 2000, 11),
             (1000, 64, 200),
+            (50, 2000, 256),
+            (20, 256, 1500),
         ] {
             let a = Array2::from_shape_fn((rows, inner), |_| rng.normal() as f32);
             let b = Array2::from_shape_fn((inner, columns), |_| rng.normal() as f32);
@@ -822,19 +836,22 @@ mod tests {
             matmul(a.view(), b.view()),
             array![[1.0, 2.0, 8.0], [3.0, 4.0, 18.0], [5.0, 6.0, 28.0]]
         );
-        // Large enough for the parallel path, checked against the sequential one.
+        // Large enough for the parallel paths, split by rows and then by columns, checked
+        // against a plain loop.
         let mut rng = SynthRng::new(51);
-        let a = Array2::from_shape_fn((300, 80), |_| rng.normal());
-        let b = Array2::from_shape_fn((80, 90), |_| rng.normal());
-        let fast = matmul(a.view(), b.view());
-        let mut plain = Array2::<f64>::zeros((300, 90));
-        for row in 0..300 {
-            for inner in 0..80 {
-                for column in 0..90 {
-                    plain[[row, column]] += a[[row, inner]] * b[[inner, column]];
+        for (rows, inner, columns) in [(300, 80, 90), (40, 300, 200)] {
+            let a = Array2::from_shape_fn((rows, inner), |_| rng.normal());
+            let b = Array2::from_shape_fn((inner, columns), |_| rng.normal());
+            let fast = matmul(a.view(), b.view());
+            let mut plain = Array2::<f64>::zeros((rows, columns));
+            for row in 0..rows {
+                for step in 0..inner {
+                    for column in 0..columns {
+                        plain[[row, column]] += a[[row, step]] * b[[step, column]];
+                    }
                 }
             }
+            assert!(fast.iter().zip(&plain).all(|(x, y)| (x - y).abs() < 1e-9));
         }
-        assert!(fast.iter().zip(&plain).all(|(x, y)| (x - y).abs() < 1e-9));
     }
 }

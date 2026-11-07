@@ -409,6 +409,72 @@ fn the_loss_chart_appears_during_training_and_cancelling_leaves_no_model() {
 }
 
 #[test]
+fn milestone_gate_gan_models_train_from_the_app() {
+    for (label, name) in [
+        ("CTGAN", "CTGAN"),
+        ("CopulaGAN (experimental)", "CopulaGAN"),
+    ] {
+        let folder = clean_folder(&format!("gan-{name}"));
+        let mut harness = harness_for(new_app(&folder));
+        settle(&mut harness);
+        click(&mut harness, "Try it with sample data");
+        wait_for_work(&mut harness);
+        notice_is_clear(&harness);
+
+        click_station(&mut harness, "Train");
+        click(&mut harness, label);
+        harness
+            .state_mut()
+            .project
+            .as_mut()
+            .unwrap()
+            .train
+            .ctgan
+            .epochs = 2;
+        settle(&mut harness);
+        click(&mut harness, "Train model");
+        wait_for_work(&mut harness);
+        notice_is_clear(&harness);
+        settle(&mut harness);
+        let project = harness.state().project.as_ref().unwrap();
+        assert_eq!(project.model.as_ref().unwrap().handle.name(), name);
+        harness.get_by_label_contains("These two networks compete");
+        if name == "CTGAN" {
+            snapshot_both_themes(&mut harness, "ctgan_train");
+        }
+
+        click(&mut harness, "Next: generate rows");
+        settle(&mut harness);
+        click(&mut harness, "Generate rows");
+        wait_for_work(&mut harness);
+        notice_is_clear(&harness);
+        assert!(harness.state().project.as_ref().unwrap().scores.is_some());
+    }
+}
+
+#[test]
+fn a_batch_the_pack_size_cannot_divide_blocks_training_and_says_why() {
+    let folder = clean_folder("gan-bad");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try it with sample data");
+    wait_for_work(&mut harness);
+    click_station(&mut harness, "Train");
+    click(&mut harness, "CTGAN");
+    harness
+        .state_mut()
+        .project
+        .as_mut()
+        .unwrap()
+        .train
+        .ctgan
+        .batch_size = 505;
+    settle(&mut harness);
+    harness.get_by_label_contains("The batch size must be even and divisible");
+    assert!(harness.state().training_blocker().is_some());
+}
+
+#[test]
 fn a_mistyped_network_setting_blocks_training_and_says_why() {
     let folder = clean_folder("tvae-bad");
     let mut harness = harness_for(new_app(&folder));

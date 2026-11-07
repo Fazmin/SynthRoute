@@ -5,10 +5,12 @@
 //! shape, and every other operation runs in sequence.
 
 pub mod check;
+pub mod critic;
 pub mod layers;
 pub mod optim;
 pub mod tape;
 
-pub use layers::{Bound, Linear, ParamId, Params};
+pub use critic::Critic;
+pub use layers::{BatchNorm, Bound, Linear, ParamId, Params};
 pub use optim::{Adam, AdamOptions};
 pub use tape::{Grads, Real, Tape, Var};

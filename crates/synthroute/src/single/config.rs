@@ -94,12 +94,78 @@ impl Default for TvaeConfig {
     }
 }
 
+/// Settings for CTGAN. Defaults follow the docs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CtganConfig {
+    pub common: CommonOptions,
+    pub epochs: usize,
+    /// Must be even and divisible by `pac`.
+    pub batch_size: usize,
+    /// How many rows the critic judges together, which helps it notice lost variety.
+    pub pac: usize,
+    /// The size of the generator's noise input.
+    pub embedding_dim: usize,
+    pub generator_layers: Vec<usize>,
+    pub discriminator_layers: Vec<usize>,
+    pub generator_learning_rate: f64,
+    pub discriminator_learning_rate: f64,
+    pub generator_decay: f64,
+    pub discriminator_decay: f64,
+    /// Critic updates per generator update.
+    pub discriminator_steps: usize,
+    /// Choose training categories by log frequency, so rare ones get more training.
+    pub log_frequency: bool,
+}
+
+impl Default for CtganConfig {
+    fn default() -> Self {
+        Self {
+            common: CommonOptions::default(),
+            epochs: 300,
+            batch_size: 500,
+            pac: 10,
+            embedding_dim: 128,
+            generator_layers: vec![256, 256],
+            discriminator_layers: vec![256, 256],
+            generator_learning_rate: 2e-4,
+            discriminator_learning_rate: 2e-4,
+            generator_decay: 1e-6,
+            discriminator_decay: 1e-6,
+            discriminator_steps: 1,
+            log_frequency: true,
+        }
+    }
+}
+
+/// Settings for CopulaGAN: CTGAN's, plus how to normalize numeric columns first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CopulaGanConfig {
+    pub ctgan: CtganConfig,
+    pub default_distribution: DistributionKind,
+    /// Overrides `default_distribution` for named columns.
+    pub numerical_distributions: BTreeMap<String, DistributionKind>,
+}
+
+impl Default for CopulaGanConfig {
+    fn default() -> Self {
+        Self {
+            ctgan: CtganConfig::default(),
+            default_distribution: DistributionKind::Beta,
+            numerical_distributions: BTreeMap::new(),
+        }
+    }
+}
+
 /// Which model to train, with its settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelConfig {
     GaussianCopula(GaussianCopulaConfig),
     Tvae(TvaeConfig),
+    Ctgan(CtganConfig),
+    CopulaGan(CopulaGanConfig),
 }
 
 impl ModelConfig {
@@ -108,6 +174,8 @@ impl ModelConfig {
         match self {
             ModelConfig::GaussianCopula(_) => "Gaussian copula",
             ModelConfig::Tvae(_) => "TVAE",
+            ModelConfig::Ctgan(_) => "CTGAN",
+            ModelConfig::CopulaGan(_) => "CopulaGAN",
         }
     }
 
@@ -115,6 +183,8 @@ impl ModelConfig {
         match self {
             ModelConfig::GaussianCopula(config) => &config.common,
             ModelConfig::Tvae(config) => &config.common,
+            ModelConfig::Ctgan(config) => &config.common,
+            ModelConfig::CopulaGan(config) => &config.ctgan.common,
         }
     }
 }

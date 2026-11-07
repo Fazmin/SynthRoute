@@ -204,7 +204,7 @@ fn the_loss_falls_and_is_reported_per_epoch() {
     });
     let mut synthesizer = Synthesizer::new(&metadata, config(20)).unwrap();
     synthesizer.fit(&table, &job).unwrap();
-    let history = synthesizer.loss_history();
+    let history = synthesizer.loss_history().remove(0).values;
     assert_eq!(history.len(), 20);
     assert!(history[19] < history[0] - 1.0, "{history:?}");
     let reported = metrics.lock().unwrap();

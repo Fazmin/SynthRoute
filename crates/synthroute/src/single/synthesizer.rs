@@ -18,6 +18,8 @@ use crate::processor::{
 };
 use crate::single::config::{CommonOptions, ModelConfig};
 use crate::single::copula::{CopulaModel, LearnedDistribution};
+use crate::single::copula_gan::CopulaGanModel;
+use crate::single::ctgan::CtganModel;
 use crate::single::tvae::TvaeModel;
 use crate::transforms::FormatOptions;
 
@@ -42,6 +44,14 @@ impl Default for SampleOptions {
     }
 }
 
+/// One line of a model's training history.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LossSeries {
+    pub name: &'static str,
+    /// The average loss at each epoch.
+    pub values: Vec<f64>,
+}
+
 /// A request for rows with some column values fixed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Condition {
@@ -61,6 +71,8 @@ const MAX_OVERDRAW: f64 = 20.0;
 enum FittedModel {
     Copula(CopulaModel),
     Tvae(TvaeModel),
+    Ctgan(CtganModel),
+    CopulaGan(CopulaGanModel),
 }
 
 impl FittedModel {
@@ -76,6 +88,8 @@ impl FittedModel {
             // This model can't fix a value directly, so conditions are met by keeping
             // the rows that happen to match.
             FittedModel::Tvae(model) => model.sample(rows, seed, job),
+            FittedModel::Ctgan(model) => model.sample(rows, conditions, seed, job),
+            FittedModel::CopulaGan(model) => model.sample(rows, conditions, seed, job),
         }
     }
 }
@@ -254,6 +268,12 @@ impl Synthesizer {
             }
             ModelConfig::Tvae(config) => {
                 FittedModel::Tvae(TvaeModel::fit(&encoded, config, self.seed, job)?)
+            }
+            ModelConfig::Ctgan(config) => {
+                FittedModel::Ctgan(CtganModel::fit(&encoded, config, self.seed, job)?)
+            }
+            ModelConfig::CopulaGan(config) => {
+                FittedModel::CopulaGan(CopulaGanModel::fit(&encoded, config, self.seed, job)?)
             }
         };
         job.progress(1.0);
@@ -468,7 +488,7 @@ impl Synthesizer {
     pub fn learned_distributions(&self) -> Result<BTreeMap<String, LearnedDistribution>> {
         match &self.fitted()?.model {
             FittedModel::Copula(model) => Ok(model.learned_distributions()),
-            FittedModel::Tvae(_) => Ok(BTreeMap::new()),
+            _ => Ok(BTreeMap::new()),
         }
     }
 
@@ -476,15 +496,27 @@ impl Synthesizer {
     pub fn learned_correlation(&self, a: &str, b: &str) -> Option<f64> {
         match &self.fitted.as_ref()?.model {
             FittedModel::Copula(model) => model.correlation_between(a, b),
-            FittedModel::Tvae(_) => None,
+            _ => None,
         }
     }
 
-    /// The training loss at each epoch. Empty for a model that doesn't train in epochs.
-    pub fn loss_history(&self) -> &[f64] {
+    /// The training losses by epoch. Empty for a model that doesn't train in epochs.
+    pub fn loss_history(&self) -> Vec<LossSeries> {
+        let series = |name: &'static str, values: &[f64]| LossSeries {
+            name,
+            values: values.to_vec(),
+        };
+        let gan = |model: &CtganModel| {
+            vec![
+                series("Generator", model.generator_losses()),
+                series("Discriminator", model.discriminator_losses()),
+            ]
+        };
         match self.fitted.as_ref().map(|fitted| &fitted.model) {
-            Some(FittedModel::Tvae(model)) => model.losses(),
-            _ => &[],
+            Some(FittedModel::Tvae(model)) => vec![series("Loss", model.losses())],
+            Some(FittedModel::Ctgan(model)) => gan(model),
+            Some(FittedModel::CopulaGan(model)) => gan(model.inner()),
+            _ => Vec::new(),
         }
     }
 
