@@ -49,6 +49,9 @@ pub enum SynthError {
     #[error("could not read the model file: {0}")]
     ModelFile(String),
 
+    #[error("the app's database reported a problem: {0}")]
+    Store(String),
+
     #[error("numerical failure: {0}")]
     Numeric(String),
 

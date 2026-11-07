@@ -1,10 +1,12 @@
 //! Tabular synthetic data: transforms, constraints, synthesizers and recipes.
 
 pub mod constraints;
+pub mod demo;
 mod persist;
 pub mod processor;
 pub mod rules;
 pub mod single;
+pub mod split;
 pub mod transforms;
 
 pub use constraints::{CompareOp, Constraint, CustomConstraint};

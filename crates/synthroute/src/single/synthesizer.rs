@@ -230,11 +230,16 @@ impl Synthesizer {
         let table = data.conform(&self.meta)?;
 
         job.stage("Applying rules");
-        let (constraints, transformed, transformed_meta) =
-            ConstraintSet::fit(&self.rules, &table, &self.meta, &self.custom)?;
+        let options = Self::processor_options(self.config.common());
+        let (constraints, transformed, transformed_meta) = ConstraintSet::fit_with(
+            &self.rules,
+            &table,
+            &self.meta,
+            &self.custom,
+            options.format,
+        )?;
 
         job.stage("Encoding columns");
-        let options = Self::processor_options(self.config.common());
         let processor = TableProcessor::fit(&transformed, &transformed_meta, &options, self.seed)?;
         let encoded = processor.encode(&transformed, self.seed)?;
 

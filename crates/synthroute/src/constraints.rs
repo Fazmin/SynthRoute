@@ -14,7 +14,8 @@ use synthroute_core::{
     Column, ColumnData, ColumnMeta, Result, SynthError, Table, TableMeta, Value,
 };
 
-use crate::transforms::round_to;
+use crate::processor::declared_format;
+use crate::transforms::{FormatOptions, NumericFormatter, round_to};
 
 /// A rule, as a user states it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -197,7 +198,7 @@ enum FittedState {
     },
     Inequality {
         new_column: String,
-        high_format: Option<String>,
+        high_finish: ColumnFinish,
     },
     OneHot {
         new_column: String,
@@ -206,9 +207,61 @@ enum FittedState {
     Range {
         ratio_column: String,
         span_column: String,
-        high_format: Option<String>,
-        middle_format: Option<String>,
+        high_finish: ColumnFinish,
+        middle_finish: ColumnFinish,
     },
+}
+
+/// How a column a rule rebuilt gets its final form: the same range, rounding and
+/// datetime format as any other column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ColumnFinish {
+    formatter: NumericFormatter,
+    datetime_format: Option<String>,
+}
+
+impl ColumnFinish {
+    fn fit(table: &Table, meta: &TableMeta, column: &str, options: FormatOptions) -> Result<Self> {
+        let values: Vec<f64> = numbers(table, column)?.into_iter().flatten().collect();
+        let column_meta = meta
+            .columns
+            .get(column)
+            .ok_or_else(|| SynthError::UnknownColumn(column.to_string()))?;
+        let is_datetime = column_meta.datetime_format.is_some();
+        // Seconds carry float noise. The datetime format itself rounds on the way out.
+        let options = FormatOptions {
+            enforce_rounding: options.enforce_rounding && !is_datetime,
+            ..options
+        };
+        Ok(Self {
+            formatter: NumericFormatter::fit(&values, options, declared_format(column_meta)),
+            datetime_format: column_meta.datetime_format.clone(),
+        })
+    }
+
+    /// Builds the finished column from seconds or numbers.
+    fn column(&self, name: &str, values: Vec<Option<f64>>, as_time: bool) -> Column {
+        let formatted = values
+            .into_iter()
+            .map(|value| value.map(|v| self.formatter.apply(v)));
+        if as_time {
+            Column::time(
+                name,
+                formatted
+                    .map(|value| {
+                        value.map(|seconds| {
+                            let micros = seconds_to_micros(seconds);
+                            self.datetime_format
+                                .as_deref()
+                                .map_or(micros, |format| normalize_datetime(micros, format))
+                        })
+                    })
+                    .collect(),
+            )
+        } else {
+            Column::num(name, formatted.collect())
+        }
+    }
 }
 
 /// Gives a transformed column a name the data can't already have.
@@ -227,31 +280,6 @@ fn numbers(table: &Table, name: &str) -> Result<Vec<Option<f64>>> {
 
 fn is_time(table: &Table, name: &str) -> Result<bool> {
     Ok(matches!(table.column(name)?.data, ColumnData::Time(_)))
-}
-
-/// Builds a column from seconds or numbers, in the same type as the original.
-fn number_column(
-    name: &str,
-    values: Vec<Option<f64>>,
-    as_time: bool,
-    format: Option<&str>,
-) -> Column {
-    if as_time {
-        Column::time(
-            name,
-            values
-                .into_iter()
-                .map(|value| {
-                    value.map(|seconds| {
-                        let micros = seconds_to_micros(seconds);
-                        format.map_or(micros, |f| normalize_datetime(micros, f))
-                    })
-                })
-                .collect(),
-        )
-    } else {
-        Column::num(name, values)
-    }
 }
 
 /// True for rows whose values aren't all present. A rule can't judge missing values,
@@ -393,6 +421,7 @@ impl FittedConstraint {
         table: Table,
         meta: TableMeta,
         custom: &CustomRegistry,
+        options: FormatOptions,
     ) -> Result<(Self, Table, TableMeta)> {
         for name in rule.columns() {
             if meta.is_key(name) {
@@ -421,11 +450,13 @@ impl FittedConstraint {
             Constraint::FixedIncrements { column, increment } => {
                 fit_increments(column, *increment, table, meta)?
             }
-            Constraint::Inequality { low, high, .. } => fit_inequality(low, high, table, meta)?,
+            Constraint::Inequality { low, high, .. } => {
+                fit_inequality(low, high, table, meta, options)?
+            }
             Constraint::OneHotEncoding { columns } => fit_one_hot(columns, table, meta)?,
             Constraint::Range {
                 low, middle, high, ..
-            } => fit_range(low, middle, high, table, meta)?,
+            } => fit_range(low, middle, high, table, meta, options)?,
             Constraint::Compare { .. } => (FittedState::None, table, meta),
             Constraint::Custom { name } => {
                 let rule = custom.get(name).ok_or_else(|| missing_custom(name))?;
@@ -526,7 +557,7 @@ impl FittedConstraint {
                 Constraint::Inequality { low, high, .. },
                 FittedState::Inequality {
                     new_column,
-                    high_format,
+                    high_finish,
                 },
             ) => {
                 let lows = numbers(&table, low)?;
@@ -538,7 +569,7 @@ impl FittedConstraint {
                     .collect();
                 let as_time = is_time(&table, low)?;
                 table.remove_column(new_column)?;
-                table.set_column(number_column(high, highs, as_time, high_format.as_deref()))?;
+                table.set_column(high_finish.column(high, highs, as_time))?;
                 Ok(table)
             }
             (
@@ -572,8 +603,8 @@ impl FittedConstraint {
                 FittedState::Range {
                     ratio_column,
                     span_column,
-                    high_format,
-                    middle_format,
+                    high_finish,
+                    middle_finish,
                 },
             ) => {
                 let lows = numbers(&table, low)?;
@@ -597,13 +628,8 @@ impl FittedConstraint {
                 let as_time = is_time(&table, low)?;
                 table.remove_column(span_column)?;
                 table.remove_column(ratio_column)?;
-                table.set_column(number_column(high, highs, as_time, high_format.as_deref()))?;
-                table.set_column(number_column(
-                    middle,
-                    middles,
-                    as_time,
-                    middle_format.as_deref(),
-                ))?;
+                table.set_column(high_finish.column(high, highs, as_time))?;
+                table.set_column(middle_finish.column(middle, middles, as_time))?;
                 Ok(table)
             }
             _ => Ok(table),
@@ -791,18 +817,12 @@ fn transform_increments(column: &str, increment: f64, mut table: Table) -> Resul
     Ok(table)
 }
 
-/// The original format of a datetime column, so reversal rounds to it.
-fn format_of(meta: &TableMeta, column: &str) -> Option<String> {
-    meta.columns
-        .get(column)
-        .and_then(|c| c.datetime_format.clone())
-}
-
 fn fit_inequality(
     low: &str,
     high: &str,
     table: Table,
     mut meta: TableMeta,
+    options: FormatOptions,
 ) -> Result<(FittedState, Table, TableMeta)> {
     let new_column = joined_name(&[low, high], "gap");
     if is_time(&table, low)? != is_time(&table, high)? {
@@ -810,7 +830,7 @@ fn fit_inequality(
             "'{low}' and '{high}' must have the same type"
         )));
     }
-    let high_format = format_of(&meta, high);
+    let high_finish = ColumnFinish::fit(&table, &meta, high, options)?;
     let table = transform_inequality(low, high, &new_column, table)?;
     replace_meta(
         &mut meta,
@@ -820,7 +840,7 @@ fn fit_inequality(
     Ok((
         FittedState::Inequality {
             new_column,
-            high_format,
+            high_finish,
         },
         table,
         meta,
@@ -906,6 +926,7 @@ fn fit_range(
     high: &str,
     table: Table,
     mut meta: TableMeta,
+    options: FormatOptions,
 ) -> Result<(FittedState, Table, TableMeta)> {
     let time_kinds = [
         is_time(&table, low)?,
@@ -919,8 +940,8 @@ fn fit_range(
     }
     let ratio_column = joined_name(&[low, middle, high], "ratio");
     let span_column = joined_name(&[low, high], "span");
-    let high_format = format_of(&meta, high);
-    let middle_format = format_of(&meta, middle);
+    let high_finish = ColumnFinish::fit(&table, &meta, high, options)?;
+    let middle_finish = ColumnFinish::fit(&table, &meta, middle, options)?;
     let table = transform_range(low, middle, high, &ratio_column, &span_column, table)?;
     replace_meta(
         &mut meta,
@@ -934,8 +955,8 @@ fn fit_range(
         FittedState::Range {
             ratio_column,
             span_column,
-            high_format,
-            middle_format,
+            high_finish,
+            middle_finish,
         },
         table,
         meta,
@@ -988,19 +1009,30 @@ pub struct ConstraintSet {
 }
 
 impl ConstraintSet {
-    /// Fits every rule in order. Returns the rewritten table and metadata for the model.
+    /// Fits every rule in order, with range and rounding enforced on rebuilt columns.
     pub fn fit(
         rules: &[Constraint],
         table: &Table,
         meta: &TableMeta,
         custom: &CustomRegistry,
     ) -> Result<(Self, Table, TableMeta)> {
+        Self::fit_with(rules, table, meta, custom, FormatOptions::default())
+    }
+
+    /// Fits every rule in order. Returns the rewritten table and metadata for the model.
+    pub fn fit_with(
+        rules: &[Constraint],
+        table: &Table,
+        meta: &TableMeta,
+        custom: &CustomRegistry,
+        options: FormatOptions,
+    ) -> Result<(Self, Table, TableMeta)> {
         let mut fitted = Vec::with_capacity(rules.len());
         let mut current_table = table.clone();
         let mut current_meta = meta.clone();
         for rule in rules {
             let (constraint, next_table, next_meta) =
-                FittedConstraint::fit(rule, current_table, current_meta, custom)?;
+                FittedConstraint::fit(rule, current_table, current_meta, custom, options)?;
             fitted.push(constraint);
             current_table = next_table;
             current_meta = next_meta;
@@ -1136,6 +1168,43 @@ mod tests {
                 .iter()
                 .all(|ok| *ok)
         );
+    }
+
+    #[test]
+    fn a_rebuilt_column_keeps_its_range_and_rounding() {
+        let table = Table::new(vec![nums("a", &[1.0, 5.0]), nums("b", &[2.5, 9.5])]).unwrap();
+        let (set, mut transformed, _) =
+            fit(&[inequality("a", "b")], &table, &numeric_meta(&["a", "b"]));
+        // A gap that would land far above b's real maximum, and one with stray decimals.
+        transformed
+            .set_column(nums("a#b#gap", &[50.0, 0.61]))
+            .unwrap();
+        let reversed = set.reverse(transformed, &registry()).unwrap();
+        let values = reversed.column("b").unwrap().data.as_numbers().unwrap();
+        assert_eq!(values[0], Some(9.5));
+        // 5 + e^0.61 - 1 = 5.84..., rounded to b's one decimal place.
+        assert_eq!(values[1], Some(5.8));
+    }
+
+    #[test]
+    fn enforcement_on_rebuilt_columns_can_be_turned_off() {
+        let table = Table::new(vec![nums("a", &[1.0]), nums("b", &[2.5])]).unwrap();
+        let options = FormatOptions {
+            enforce_min_max: false,
+            enforce_rounding: false,
+        };
+        let (set, mut transformed, _) = ConstraintSet::fit_with(
+            &[inequality("a", "b")],
+            &table,
+            &numeric_meta(&["a", "b"]),
+            &registry(),
+            options,
+        )
+        .unwrap();
+        transformed.set_column(nums("a#b#gap", &[5.0])).unwrap();
+        let reversed = set.reverse(transformed, &registry()).unwrap();
+        let value = reversed.column("b").unwrap().data.as_numbers().unwrap()[0].unwrap();
+        assert!((value - (1.0 + 5f64.exp_m1())).abs() < 1e-9, "{value}");
     }
 
     #[test]
@@ -1648,7 +1717,12 @@ mod tests {
             let middle: Vec<f64> = a.iter().zip(&b).map(|(x, y)| x + (y - x) * rng.uniform()).collect();
             let table = Table::new(vec![nums("a", &a), nums("m", &middle), nums("b", &b)]).unwrap();
             let rule = Constraint::Range { low: "a".into(), middle: "m".into(), high: "b".into(), strict: false };
-            let (set, mut transformed, _) = fit(&[rule], &table, &numeric_meta(&["a", "m", "b"]));
+            // With enforcement off, the transform alone must guarantee validity. With it
+            // on, a value clipped to its range can break a rule, and sampling rejects it.
+            let options = FormatOptions { enforce_min_max: false, enforce_rounding: false };
+            let (set, mut transformed, _) = ConstraintSet::fit_with(
+                &[rule], &table, &numeric_meta(&["a", "m", "b"]), &registry(), options,
+            ).unwrap();
             transformed.set_column(nums("a#m#b#ratio", &wild_ratio)).unwrap();
             transformed.set_column(nums("a#b#span", &wild_gap)).unwrap();
             let reversed = set.reverse(transformed, &registry()).unwrap();

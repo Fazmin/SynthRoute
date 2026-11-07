@@ -7,12 +7,14 @@
 pub mod diagnostic;
 pub mod hints;
 pub mod metrics;
+pub mod plots;
 pub mod privacy;
 pub mod quality;
 pub mod sequential;
 
 pub use diagnostic::{DiagnosticReport, diagnostic, diagnostic_single};
 pub use hints::{Hint, HintLevel, diagnostic_hints, quality_hints};
+pub use plots::{ColumnComparison, PairGrid, column_comparison, pair_grid};
 pub use privacy::{
     AuditOptions, CapMethod, DisclosureBreakdown, HoldoutDistance, PrivacyAudit, Risk,
     disclosure_protection, disclosure_protection_estimate, privacy_audit,

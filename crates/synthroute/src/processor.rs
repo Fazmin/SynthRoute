@@ -159,6 +159,23 @@ fn null_share(data: &ColumnData) -> f64 {
     }
 }
 
+/// The bounds and precision a column's metadata declares. Datetime bounds are in
+/// seconds, read in the column's own format.
+pub(crate) fn declared_format(meta: &ColumnMeta) -> DeclaredFormat {
+    match &meta.datetime_format {
+        Some(format) => DeclaredFormat {
+            min: declared_seconds(&meta.range_min, format),
+            max: declared_seconds(&meta.range_max, format),
+            decimals: None,
+        },
+        None => DeclaredFormat {
+            min: json_number(&meta.range_min),
+            max: json_number(&meta.range_max),
+            decimals: meta.decimal_places.map(|places| places.max(0) as u32),
+        },
+    }
+}
+
 /// Reads a declared datetime bound in the column's format, as seconds.
 fn declared_seconds(value: &Option<JsonValue>, format: &str) -> Option<f64> {
     match value.as_ref()? {
@@ -592,15 +609,10 @@ fn plan_column(
                 .into_iter()
                 .flatten()
                 .collect();
-            let declared = DeclaredFormat {
-                min: json_number(&meta.range_min),
-                max: json_number(&meta.range_max),
-                decimals: meta.decimal_places.map(|places| places.max(0) as u32),
-            };
             Ok(ColumnPlan::Continuous {
                 name: name.to_string(),
                 datetime_format: None,
-                formatter: NumericFormatter::fit(&numbers, options.format, declared),
+                formatter: NumericFormatter::fit(&numbers, options.format, declared_format(meta)),
                 missing_shares: missing_shares(data),
             })
         }
@@ -614,11 +626,6 @@ fn plan_column(
                 .into_iter()
                 .flatten()
                 .collect();
-            let declared = DeclaredFormat {
-                min: declared_seconds(&meta.range_min, &format),
-                max: declared_seconds(&meta.range_max, &format),
-                decimals: None,
-            };
             // Seconds carry float noise. The format itself rounds on the way out.
             let datetime_options = FormatOptions {
                 enforce_rounding: false,
@@ -627,7 +634,7 @@ fn plan_column(
             Ok(ColumnPlan::Continuous {
                 name: name.to_string(),
                 datetime_format: Some(format),
-                formatter: NumericFormatter::fit(&numbers, datetime_options, declared),
+                formatter: NumericFormatter::fit(&numbers, datetime_options, declared_format(meta)),
                 missing_shares: missing_shares(data),
             })
         }

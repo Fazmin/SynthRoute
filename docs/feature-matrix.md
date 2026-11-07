@@ -1,0 +1,24 @@
+# Feature matrix
+
+Every library capability, where it appears in the app, and the test that covers it. Each row needs a passing UI test before the project is done. `app_flows` is `crates/synthroute-app/tests/app_flows.rs`.
+
+| Capability | Screen | UI test |
+|---|---|---|
+| Load CSV files | Data | `moved_and_changed_files_are_reported_when_a_project_reopens` |
+| Sample dataset | Home, Data | `milestone_gate_the_whole_route_works_in_both_themes` |
+| Detect metadata | Data (runs on load) | `milestone_gate_the_whole_route_works_in_both_themes` |
+| PII Radar | Data | `milestone_gate_the_whole_route_works_in_both_themes` |
+| Column types, keys | Schema | `milestone_gate_the_whole_route_works_in_both_themes` |
+| Rule Finder | Rules | `milestone_gate_the_whole_route_works_in_both_themes` |
+| Predefined rules | Rules | Pending at milestone 11 |
+| Gaussian copula | Train | `milestone_gate_the_whole_route_works_in_both_themes` |
+| Save and load models | Train, reopening a project | `a_project_reopens_with_its_schema_rules_model_and_rows` |
+| Sampling | Generate | `milestone_gate_the_whole_route_works_in_both_themes` |
+| Conditional sampling | Generate | Pending at milestone 11 |
+| Quality, diagnostic, Privacy Audit | Evaluate | `milestone_gate_the_whole_route_works_in_both_themes` |
+| Run history | History | `history_records_each_step` |
+| Themes | Settings | `the_theme_choice_is_remembered` |
+
+**Library only, by design:**
+
+- Custom rules written in Rust (`CustomConstraint`). They're code, so the app offers comparison rules instead, which cover the same simple cases.
