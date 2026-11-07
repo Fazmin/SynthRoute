@@ -56,11 +56,50 @@ impl Default for GaussianCopulaConfig {
     }
 }
 
+/// Settings for TVAE. Defaults follow the docs and the paper. The docs don't state a
+/// batch size, so decision D-036 sets it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TvaeConfig {
+    pub common: CommonOptions,
+    pub epochs: usize,
+    pub batch_size: usize,
+    /// The size of the latent space.
+    pub latent_size: usize,
+    pub encoder_layers: Vec<usize>,
+    pub decoder_layers: Vec<usize>,
+    pub learning_rate: f64,
+    /// L2 regularization.
+    pub l2scale: f64,
+    /// Multiplies the reconstruction error.
+    pub loss_factor: f64,
+}
+
+impl Default for TvaeConfig {
+    fn default() -> Self {
+        Self {
+            common: CommonOptions {
+                enforce_rounding: false,
+                ..CommonOptions::default()
+            },
+            epochs: 300,
+            batch_size: 500,
+            latent_size: 128,
+            encoder_layers: vec![128, 128],
+            decoder_layers: vec![128, 128],
+            learning_rate: 1e-3,
+            l2scale: 1e-5,
+            loss_factor: 2.0,
+        }
+    }
+}
+
 /// Which model to train, with its settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelConfig {
     GaussianCopula(GaussianCopulaConfig),
+    Tvae(TvaeConfig),
 }
 
 impl ModelConfig {
@@ -68,12 +107,14 @@ impl ModelConfig {
     pub fn name(&self) -> &'static str {
         match self {
             ModelConfig::GaussianCopula(_) => "Gaussian copula",
+            ModelConfig::Tvae(_) => "TVAE",
         }
     }
 
     pub fn common(&self) -> &CommonOptions {
         match self {
             ModelConfig::GaussianCopula(config) => &config.common,
+            ModelConfig::Tvae(config) => &config.common,
         }
     }
 }

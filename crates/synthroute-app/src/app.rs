@@ -457,6 +457,7 @@ impl SynthRouteApp {
             .schema_problem
             .as_ref()
             .map(|problem| format!("Fix the schema first: {problem}"))
+            .or_else(|| project.train.problem())
     }
 
     /// Trains the chosen model.
@@ -1016,7 +1017,7 @@ impl SynthRouteApp {
                 if project.has_data() {
                     let rows: usize = project.tables.values().map(|t| t.table.nrows()).sum();
                     (
-                        format!("{}, {rows} rows", table_count(project.tables.len())),
+                        format!("{}, {rows} rows", plural(project.tables.len(), "table")),
                         StationState::Done,
                     )
                 } else {
@@ -1042,10 +1043,14 @@ impl SynthRouteApp {
                 if !project.has_data() {
                     ("Optional".to_string(), StationState::Ahead)
                 } else if count > 0 {
-                    (format!("{count} rule(s)"), StationState::Done)
+                    (plural(count, "rule"), StationState::Done)
                 } else {
                     ("Optional".to_string(), StationState::Done)
                 }
+            }
+            // A long run shouldn't read as the model it's about to replace.
+            Screen::Train if self.job.as_ref().is_some_and(|job| job.kind == "train") => {
+                ("Training now".to_string(), StationState::Ahead)
             }
             Screen::Train => match (&project.model, project.model_is_stale) {
                 (Some(_), true) => ("Out of date".to_string(), StationState::Stale),
@@ -1240,10 +1245,10 @@ impl eframe::App for SynthRouteApp {
 }
 
 /// "1 table" or "3 tables".
-pub(crate) fn table_count(tables: usize) -> String {
-    if tables == 1 {
-        "1 table".to_string()
+pub(crate) fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
     } else {
-        format!("{tables} tables")
+        format!("{count} {noun}s")
     }
 }

@@ -1,6 +1,7 @@
 //! Choose a model and train it.
 
 use egui::{RichText, Ui};
+use egui_plot::{Line, Plot, PlotPoints, log_grid_spacer};
 use synthroute::{CategoryEncoding, DistributionKind, Sdtype};
 
 use crate::app::SynthRouteApp;
@@ -148,6 +149,91 @@ fn copula_settings(ui: &mut Ui, project: &mut Project) {
     }
 }
 
+/// Training loss by epoch: the same chart during training and after it.
+fn loss_chart(ui: &mut Ui, points: &[[f64; 2]], palette: &Palette) {
+    let line: PlotPoints<'static> = points.to_vec().into();
+    Plot::new("training-loss")
+        .height(180.0)
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .show_grid(false)
+        .x_axis_label("Epoch")
+        .y_axis_label("Loss")
+        // Ticks at powers of 10 can leave a range with no labels at all: step 10 too
+        // tight to label, and no multiple of 100 inside it. Powers of 5 leave no such gap.
+        .y_grid_spacer(log_grid_spacer(5))
+        .show(ui, |plot| {
+            plot.line(Line::new("Loss", line).color(palette.route).width(2.0));
+        });
+}
+
+fn tvae_settings(ui: &mut Ui, project: &mut Project) {
+    let tvae = &mut project.train.tvae;
+    ui.horizontal(|ui| {
+        labeled(ui, "Epochs", |ui| {
+            ui.add(egui::DragValue::new(&mut tvae.epochs).range(1..=100_000))
+        });
+        muted(
+            ui,
+            "Passes through the data. More can learn finer patterns, and take longer.",
+        );
+    });
+    egui::CollapsingHeader::new("Network settings").show(ui, |ui| {
+        egui::Grid::new("tvae-settings")
+            .num_columns(2)
+            .spacing([18.0, 4.0])
+            .show(ui, |ui| {
+                let row =
+                    |ui: &mut Ui, name: &str, add: &mut dyn FnMut(&mut Ui) -> egui::Response| {
+                        let label = ui.label(name);
+                        add(ui).labelled_by(label.id);
+                        ui.end_row();
+                    };
+                row(ui, "Batch size", &mut |ui| {
+                    ui.add(egui::DragValue::new(&mut tvae.batch_size).range(1..=1_000_000))
+                });
+                row(ui, "Latent size", &mut |ui| {
+                    ui.add(egui::DragValue::new(&mut tvae.latent_size).range(1..=4096))
+                });
+                row(ui, "Encoder layers", &mut |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut tvae.encoder_layers).desired_width(120.0),
+                    )
+                });
+                row(ui, "Decoder layers", &mut |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut tvae.decoder_layers).desired_width(120.0),
+                    )
+                });
+                row(ui, "Learning rate", &mut |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut tvae.learning_rate)
+                            .speed(1e-4)
+                            .range(1e-6..=1.0)
+                            .max_decimals(6),
+                    )
+                });
+                row(ui, "L2 scale", &mut |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut tvae.l2scale)
+                            .speed(1e-6)
+                            .range(0.0..=1.0)
+                            .max_decimals(7),
+                    )
+                });
+                row(ui, "Reconstruction weight", &mut |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut tvae.loss_factor)
+                            .speed(0.1)
+                            .range(0.01..=1000.0),
+                    )
+                });
+            });
+    });
+}
+
 fn common_settings(ui: &mut Ui, project: &mut Project) {
     let active = project.active_table_name().unwrap_or_default();
     let sensitive: Vec<String> = project
@@ -170,10 +256,12 @@ fn common_settings(ui: &mut Ui, project: &mut Project) {
         &mut settings.enforce_min_max,
         "Keep numbers inside the real range",
     );
-    ui.checkbox(
-        &mut settings.enforce_rounding,
-        "Match the real number of decimal places",
-    );
+    let rounding = if model == ModelChoice::Tvae {
+        &mut settings.tvae.enforce_rounding
+    } else {
+        &mut settings.enforce_rounding
+    };
+    ui.checkbox(rounding, "Match the real number of decimal places");
     if model.supports_holdout() {
         ui.horizontal(|ui| {
             labeled(ui, "Hold back", |ui| {
@@ -261,6 +349,22 @@ fn current_model_section(ui: &mut Ui, project: &Project, export: &mut bool) {
     if ui.button("Save a copy of the model").clicked() {
         *export = true;
     }
+    if let ModelHandle::Single(synthesizer) = &model.handle
+        && !synthesizer.loss_history().is_empty()
+    {
+        let points: Vec<[f64; 2]> = synthesizer
+            .loss_history()
+            .iter()
+            .enumerate()
+            .map(|(epoch, loss)| [epoch as f64, *loss])
+            .collect();
+        ui.add_space(4.0);
+        ui.label(format!(
+            "Training loss, ending at {:.2}. Lower is better, and a line that's still falling means more epochs could help.",
+            points.last().map_or(0.0, |point| point[1])
+        ));
+        loss_chart(ui, &points, &palette);
+    }
     let active = project.active_table_name().unwrap_or_default();
     let learned = match &model.handle {
         ModelHandle::Single(synthesizer) => synthesizer.learned_distributions(),
@@ -305,6 +409,11 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
         "Teach a model the patterns in your data. It can then generate as many new rows as you need.",
     );
     let blocker = app.training_blocker();
+    let palette = Palette::of(ui.ctx());
+    let running_loss = app
+        .job
+        .as_ref()
+        .and_then(|job| job.metrics.get("loss").cloned());
     let Some(project) = app.project.as_mut() else {
         return;
     };
@@ -317,6 +426,10 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
         return;
     }
     project.settle_model_choice();
+    if let Some(job) = &running_loss {
+        section(ui, "Training");
+        loss_chart(ui, job, &palette);
+    }
     if let Some(blocker) = &blocker {
         message(ui, Tone::Warn, blocker);
         ui.add_space(6.0);
@@ -342,7 +455,11 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
         });
     }
     ui.add_space(4.0);
-    copula_settings(ui, project);
+    if project.train.model == ModelChoice::Tvae {
+        tvae_settings(ui, project);
+    } else {
+        copula_settings(ui, project);
+    }
     egui::CollapsingHeader::new("More settings")
         .default_open(false)
         .show(ui, |ui| {
@@ -366,15 +483,21 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
 /// The train screen's pinned actions.
 pub fn actions(app: &mut SynthRouteApp, ui: &mut Ui) {
     let ready = !app.is_busy() && app.training_blocker().is_none();
-    if primary_button(ui, "Train model", ready).clicked() {
-        app.save_project();
-        app.train();
-    }
     let trained = app
         .project
         .as_ref()
         .is_some_and(|project| project.model.is_some() && !project.model_is_stale);
-    if trained && primary_button(ui, "Next: generate rows", true).clicked() {
+    // Once there's a current model, moving on is the next step, not training again.
+    let train = if trained {
+        ui.add_enabled(ready, egui::Button::new("Train model"))
+    } else {
+        primary_button(ui, "Train model", ready)
+    };
+    if train.clicked() {
+        app.save_project();
+        app.train();
+    }
+    if trained && !app.is_busy() && primary_button(ui, "Next: generate rows", true).clicked() {
         app.save_project();
         app.screen = Screen::Generate;
     }

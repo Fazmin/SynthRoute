@@ -9,7 +9,7 @@ use serde::Serialize;
 use synthroute::{
     ColumnMeta, Condition, Constraint, DistributionKind, GaussianCopulaConfig, HmaConfig, Job,
     Metadata, ModelConfig, ModelKind, MultiSynthesizer, RuleFinderOptions, SampleOptions,
-    SynthError, Synthesizer, Table, find_rules, model_kind,
+    SynthError, Synthesizer, Table, TvaeConfig, find_rules, model_kind,
 };
 use synthroute_core::pii_radar::{ScanOptions, scan_against_metadata, scan_table};
 use synthroute_core::{Dataset, JobEvent};
@@ -87,12 +87,18 @@ enum Command {
         /// Where to save the model.
         #[arg(long, short)]
         output: PathBuf,
-        /// Full model settings as JSON. Takes priority over --distribution.
+        /// Full model settings as JSON. Takes priority over the options below.
         #[arg(long)]
         config: Option<PathBuf>,
+        /// The single-table model: gaussian_copula or tvae.
+        #[arg(long, default_value = "gaussian_copula")]
+        model: String,
         /// Default distribution for the Gaussian copula.
         #[arg(long, default_value = "beta")]
         distribution: String,
+        /// Passes through the data, for a neural model.
+        #[arg(long)]
+        epochs: Option<usize>,
         /// Rules as JSON. For one table, a list of rules, as written by
         /// `find-rules --output`. For several, an object of lists, by table.
         #[arg(long)]
@@ -178,6 +184,9 @@ fn job_for(quiet: bool) -> Job {
     Job::with_sink(|event| match event {
         JobEvent::Stage(name) => eprintln!("{name}..."),
         JobEvent::Note(note) => eprintln!("note: {note}"),
+        JobEvent::Metric { name, step, value } if step % 50 == 0 => {
+            eprintln!("  step {step}: {name} {value:.3}");
+        }
         JobEvent::Progress(_) | JobEvent::Metric { .. } => {}
     })
 }
@@ -237,15 +246,21 @@ fn run(command: Command, job: &Job) -> CliResult<()> {
             metadata,
             output,
             config,
+            model,
             distribution,
+            epochs,
             rules,
             seed,
         } => fit(
             &inputs,
             &metadata,
             &output,
-            config.as_deref(),
-            &distribution,
+            &ModelOptions {
+                config,
+                model,
+                distribution,
+                epochs,
+            },
             rules.as_deref(),
             seed,
             job,
@@ -422,18 +437,62 @@ fn read_text(path: &Path) -> CliResult<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The model options on `fit`.
+struct ModelOptions {
+    /// Full settings as JSON, which take priority over the others.
+    config: Option<PathBuf>,
+    model: String,
+    distribution: String,
+    epochs: Option<usize>,
+}
+
+impl ModelOptions {
+    fn config(&self) -> CliResult<ModelConfig> {
+        match self.model.as_str() {
+            "gaussian_copula" => {
+                if self.epochs.is_some() {
+                    return Err(SynthError::Config(
+                        "--epochs is for neural models, and the Gaussian copula doesn't train in epochs"
+                            .to_string(),
+                    ));
+                }
+                Ok(ModelConfig::GaussianCopula(GaussianCopulaConfig {
+                    default_distribution: DistributionKind::parse(&self.distribution)?,
+                    ..GaussianCopulaConfig::default()
+                }))
+            }
+            "tvae" => {
+                let defaults = TvaeConfig::default();
+                Ok(ModelConfig::Tvae(TvaeConfig {
+                    epochs: self.epochs.unwrap_or(defaults.epochs),
+                    ..defaults
+                }))
+            }
+            other => Err(SynthError::Config(format!(
+                "unknown model '{other}'. Use gaussian_copula or tvae."
+            ))),
+        }
+    }
+}
+
 fn fit(
     inputs: &[PathBuf],
     metadata_path: &Path,
     output: &Path,
-    config_path: Option<&Path>,
-    distribution: &str,
+    choice: &ModelOptions,
     rules_path: Option<&Path>,
     seed: u64,
     job: &Job,
 ) -> CliResult<()> {
     let metadata = Metadata::load(metadata_path)?;
+    let config_path = choice.config.as_deref();
     if metadata.tables.len() > 1 {
+        if choice.model != "gaussian_copula" || choice.epochs.is_some() {
+            return Err(SynthError::Config(
+                "linked tables train with their own model, so --model and --epochs don't apply"
+                    .to_string(),
+            ));
+        }
         return fit_multi(
             inputs,
             &metadata,
@@ -452,10 +511,7 @@ fn fit(
     };
     let config = match config_path {
         Some(path) => serde_json::from_str::<ModelConfig>(&read_text(path)?)?,
-        None => ModelConfig::GaussianCopula(GaussianCopulaConfig {
-            default_distribution: DistributionKind::parse(distribution)?,
-            ..GaussianCopulaConfig::default()
-        }),
+        None => choice.config()?,
     };
     let mut synthesizer = Synthesizer::new(&metadata, config)?.with_seed(seed);
     if let Some(path) = rules_path {

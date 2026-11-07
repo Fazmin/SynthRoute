@@ -3604,6 +3604,7 @@ dependencies = [
  "chrono",
  "fake",
  "indexmap",
+ "ndarray",
  "postcard",
  "proptest",
  "rand_core 0.10.1",
@@ -3685,8 +3686,10 @@ name = "synthroute-nn"
 version = "0.1.0"
 dependencies = [
  "ndarray",
+ "num-traits",
  "rayon",
  "serde",
+ "serde_json",
  "synthroute-core",
 ]
 

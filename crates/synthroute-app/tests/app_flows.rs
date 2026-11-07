@@ -300,6 +300,137 @@ fn a_linked_project_reopens_with_its_model_and_rows() {
 }
 
 #[test]
+fn milestone_gate_a_neural_model_trains_from_the_app() {
+    let folder = clean_folder("tvae");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try it with sample data");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+
+    click_station(&mut harness, "Train");
+    click(&mut harness, "TVAE");
+    harness
+        .state_mut()
+        .project
+        .as_mut()
+        .unwrap()
+        .train
+        .tvae
+        .epochs = 3;
+    settle(&mut harness);
+    harness.get_by_label_contains("Network settings");
+
+    click(&mut harness, "Train model");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    settle(&mut harness);
+    let project = harness.state().project.as_ref().unwrap();
+    assert_eq!(project.model.as_ref().unwrap().handle.name(), "TVAE");
+    harness.get_by_label_contains("Training loss, ending at");
+    snapshot_both_themes(&mut harness, "tvae_train");
+
+    click(&mut harness, "Next: generate rows");
+    settle(&mut harness);
+    click(&mut harness, "Generate rows");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    assert!(harness.state().project.as_ref().unwrap().scores.is_some());
+    assert_eq!(harness.state().screen, Screen::Generate);
+
+    // The model survives closing and reopening the project.
+    let id = harness.state().project.as_ref().unwrap().id;
+    harness.state_mut().save_project();
+    let mut reopened = harness_for(new_app(&folder));
+    settle(&mut reopened);
+    reopened.state_mut().open_project(id).unwrap();
+    wait_for_work(&mut reopened);
+    notice_is_clear(&reopened);
+    assert_eq!(
+        reopened
+            .state()
+            .project
+            .as_ref()
+            .unwrap()
+            .model
+            .as_ref()
+            .unwrap()
+            .handle
+            .name(),
+        "TVAE"
+    );
+}
+
+#[test]
+fn the_loss_chart_appears_during_training_and_cancelling_leaves_no_model() {
+    let folder = clean_folder("tvae-live");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try it with sample data");
+    wait_for_work(&mut harness);
+    click_station(&mut harness, "Train");
+    click(&mut harness, "TVAE");
+    harness
+        .state_mut()
+        .project
+        .as_mut()
+        .unwrap()
+        .train
+        .tvae
+        .epochs = 100_000;
+    settle(&mut harness);
+    click(&mut harness, "Train model");
+
+    let reported = |harness: &Harness<'static, SynthRouteApp>| {
+        harness
+            .state()
+            .job
+            .as_ref()
+            .and_then(|job| job.metrics.get("loss"))
+            .map_or(0, Vec::len)
+    };
+    let started = std::time::Instant::now();
+    while reported(&harness) < 3 {
+        harness.step();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(120),
+            "no loss was reported"
+        );
+    }
+    harness.step();
+    harness.get_by_label("Training");
+    harness.get_by_label_contains("Training now");
+
+    click(&mut harness, "Cancel");
+    wait_for_work(&mut harness);
+    settle(&mut harness);
+    assert!(harness.state().project.as_ref().unwrap().model.is_none());
+    assert!(harness.query_by_label("Training").is_none());
+}
+
+#[test]
+fn a_mistyped_network_setting_blocks_training_and_says_why() {
+    let folder = clean_folder("tvae-bad");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try it with sample data");
+    wait_for_work(&mut harness);
+    click_station(&mut harness, "Train");
+    click(&mut harness, "TVAE");
+    harness
+        .state_mut()
+        .project
+        .as_mut()
+        .unwrap()
+        .train
+        .tvae
+        .encoder_layers = "128, wide".to_string();
+    settle(&mut harness);
+    harness.get_by_label_contains("Encoder layers must be whole numbers");
+    assert!(harness.state().training_blocker().is_some());
+}
+
+#[test]
 fn history_records_each_step() {
     let folder = clean_folder("history");
     let mut harness = harness_for(new_app(&folder));

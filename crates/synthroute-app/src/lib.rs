@@ -9,4 +9,4 @@ pub mod widgets;
 pub mod work;
 
 pub use app::{Settings, SynthRouteApp, ThemeChoice};
-pub use state::Screen;
+pub use state::{ModelChoice, Screen};

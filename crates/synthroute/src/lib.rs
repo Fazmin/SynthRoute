@@ -16,7 +16,7 @@ pub use persist::{Kind as ModelKind, model_kind};
 pub use rules::{RuleFinderOptions, RuleSuggestion, find_rules};
 pub use single::{
     CategoryEncoding, CommonOptions, Condition, GaussianCopulaConfig, LearnedDistribution,
-    ModelConfig, SampleOptions, Synthesizer,
+    ModelConfig, SampleOptions, Synthesizer, TvaeConfig,
 };
 pub use synthroute_core::{
     Column, ColumnData, ColumnMeta, Dataset, Job, Metadata, Relationship, Result, Sdtype,

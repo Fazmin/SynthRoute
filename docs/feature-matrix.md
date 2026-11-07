@@ -12,6 +12,7 @@ Every library capability, where it appears in the app, and the test that covers 
 | Rule Finder | Rules | `milestone_gate_the_whole_route_works_in_both_themes` |
 | Predefined rules | Rules | Pending at milestone 11 |
 | Gaussian copula | Train | `milestone_gate_the_whole_route_works_in_both_themes` |
+| TVAE, with a live loss chart | Train | `milestone_gate_a_neural_model_trains_from_the_app` |
 | Save and load models | Train, reopening a project | `a_project_reopens_with_its_schema_rules_model_and_rows` |
 | Linked tables (HMA) | Data, Schema, Train, Generate, Evaluate | `milestone_gate_linked_tables_work_from_start_to_finish` |
 | Sampling | Generate | `milestone_gate_the_whole_route_works_in_both_themes` |

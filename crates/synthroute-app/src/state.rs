@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use synthroute::{
     CategoryEncoding, CommonOptions, Constraint, Dataset, DistributionKind, GaussianCopulaConfig,
     HmaConfig, Metadata, ModelConfig, MultiSynthesizer, RuleSuggestion, Synthesizer, Table,
+    TvaeConfig,
 };
 use synthroute_core::pii_radar::PiiFinding;
 use synthroute_eval::{
@@ -104,6 +105,7 @@ pub struct SuggestionRow {
 pub enum ModelChoice {
     GaussianCopula,
     MultiTable,
+    Tvae,
 }
 
 impl ModelChoice {
@@ -112,7 +114,7 @@ impl ModelChoice {
         if tables > 1 {
             &[ModelChoice::MultiTable]
         } else {
-            &[ModelChoice::GaussianCopula]
+            &[ModelChoice::GaussianCopula, ModelChoice::Tvae]
         }
     }
 
@@ -120,6 +122,7 @@ impl ModelChoice {
         match self {
             ModelChoice::GaussianCopula => "Gaussian copula",
             ModelChoice::MultiTable => "Linked tables (HMA)",
+            ModelChoice::Tvae => "TVAE",
         }
     }
 
@@ -131,6 +134,9 @@ impl ModelChoice {
             }
             ModelChoice::MultiTable => {
                 "Learns each table, and how each parent row shapes its child rows: how many there are, and what they look like. Works best with a few tables and one or two levels of links."
+            }
+            ModelChoice::Tvae => {
+                "A neural network. It can learn patterns a straight line can't, such as a category with its own peak in a number, and it takes longer to train: seconds for small tables, many minutes for large ones."
             }
         }
     }
@@ -144,6 +150,56 @@ impl ModelChoice {
     pub fn allows_kernel_density(self) -> bool {
         self != ModelChoice::MultiTable
     }
+}
+
+/// TVAE's settings on the Train screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TvaeSettings {
+    pub epochs: usize,
+    pub batch_size: usize,
+    pub latent_size: usize,
+    /// Layer sizes, as typed: numbers separated by commas.
+    pub encoder_layers: String,
+    pub decoder_layers: String,
+    pub learning_rate: f64,
+    pub l2scale: f64,
+    pub loss_factor: f64,
+    /// Kept apart from the shared setting, since this model's documented default differs.
+    pub enforce_rounding: bool,
+}
+
+impl Default for TvaeSettings {
+    fn default() -> Self {
+        let defaults = TvaeConfig::default();
+        let text = |sizes: &[usize]| {
+            sizes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Self {
+            epochs: defaults.epochs,
+            batch_size: defaults.batch_size,
+            latent_size: defaults.latent_size,
+            encoder_layers: text(&defaults.encoder_layers),
+            decoder_layers: text(&defaults.decoder_layers),
+            learning_rate: defaults.learning_rate,
+            l2scale: defaults.l2scale,
+            loss_factor: defaults.loss_factor,
+            enforce_rounding: defaults.common.enforce_rounding,
+        }
+    }
+}
+
+/// Reads layer sizes typed as numbers separated by commas.
+pub fn parse_layers(text: &str) -> Option<Vec<usize>> {
+    let sizes: Option<Vec<usize>> = text
+        .split(',')
+        .map(|part| part.trim().parse().ok().filter(|size| *size > 0))
+        .collect();
+    sizes.filter(|sizes| !sizes.is_empty())
 }
 
 /// Everything the Train screen sets.
@@ -167,6 +223,7 @@ pub struct TrainSettings {
     /// Use one correlation for all of a table's children, which needs fewer columns.
     pub share_child_correlation: bool,
     pub max_extended_columns: usize,
+    pub tvae: TvaeSettings,
 }
 
 impl Default for TrainSettings {
@@ -184,28 +241,67 @@ impl Default for TrainSettings {
             seed: 0,
             share_child_correlation: false,
             max_extended_columns: HmaConfig::default().max_extended_columns,
+            tvae: TvaeSettings::default(),
         }
     }
 }
 
 impl TrainSettings {
+    /// What stops these settings from training, if anything.
+    pub fn problem(&self) -> Option<String> {
+        if self.model != ModelChoice::Tvae {
+            return None;
+        }
+        for (name, text) in [
+            ("Encoder layers", &self.tvae.encoder_layers),
+            ("Decoder layers", &self.tvae.decoder_layers),
+        ] {
+            if parse_layers(text).is_none() {
+                return Some(format!(
+                    "{name} must be whole numbers above 0, separated by commas, like 128, 128."
+                ));
+            }
+        }
+        None
+    }
+
+    fn common_options(&self, table: &str, enforce_rounding: bool) -> CommonOptions {
+        CommonOptions {
+            enforce_min_max_values: self.enforce_min_max,
+            enforce_rounding,
+            locales: self
+                .locales
+                .split(',')
+                .map(|locale| locale.trim().to_string())
+                .filter(|locale| !locale.is_empty())
+                .collect(),
+            pseudo_anonymized_columns: self
+                .pseudo_anonymized
+                .get(table)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    fn tvae_config(&self, table: &str) -> TvaeConfig {
+        let tvae = &self.tvae;
+        let defaults = TvaeConfig::default();
+        TvaeConfig {
+            common: self.common_options(table, tvae.enforce_rounding),
+            epochs: tvae.epochs,
+            batch_size: tvae.batch_size,
+            latent_size: tvae.latent_size,
+            encoder_layers: parse_layers(&tvae.encoder_layers).unwrap_or(defaults.encoder_layers),
+            decoder_layers: parse_layers(&tvae.decoder_layers).unwrap_or(defaults.decoder_layers),
+            learning_rate: tvae.learning_rate,
+            l2scale: tvae.l2scale,
+            loss_factor: tvae.loss_factor,
+        }
+    }
+
     fn table_config(&self, table: &str) -> GaussianCopulaConfig {
         GaussianCopulaConfig {
-            common: CommonOptions {
-                enforce_min_max_values: self.enforce_min_max,
-                enforce_rounding: self.enforce_rounding,
-                locales: self
-                    .locales
-                    .split(',')
-                    .map(|locale| locale.trim().to_string())
-                    .filter(|locale| !locale.is_empty())
-                    .collect(),
-                pseudo_anonymized_columns: self
-                    .pseudo_anonymized
-                    .get(table)
-                    .cloned()
-                    .unwrap_or_default(),
-            },
+            common: self.common_options(table, self.enforce_rounding),
             default_distribution: self.default_distribution,
             numerical_distributions: self
                 .numerical_distributions
@@ -222,7 +318,10 @@ impl TrainSettings {
 
     /// The library settings for a single-table model.
     pub fn model_config(&self, table: &str) -> ModelConfig {
-        ModelConfig::GaussianCopula(self.table_config(table))
+        match self.model {
+            ModelChoice::Tvae => ModelConfig::Tvae(self.tvae_config(table)),
+            _ => ModelConfig::GaussianCopula(self.table_config(table)),
+        }
     }
 
     /// The library settings for a multi-table model.

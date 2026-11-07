@@ -64,6 +64,65 @@ fn write_bookings(path: &Path, rows: usize) {
 }
 
 #[test]
+fn a_neural_model_trains_and_samples_from_the_command_line() {
+    let folder = TempFolder::new("tvae");
+    let data = folder.path("bookings.csv");
+    write_bookings(Path::new(&data), 200);
+    let metadata = folder.path("metadata.json");
+    let model = folder.path("model.srm");
+    let out = folder.path("out.csv");
+    run_ok(&["--quiet", "detect", &data, "--output", &metadata]);
+    let fitted = run_ok(&[
+        "--quiet",
+        "fit",
+        &data,
+        "--metadata",
+        &metadata,
+        "--output",
+        &model,
+        "--model",
+        "tvae",
+        "--epochs",
+        "3",
+    ]);
+    assert!(fitted.contains("Trained on 200 rows"), "{fitted}");
+    run_ok(&[
+        "--quiet", "sample", &model, "--rows", "50", "--output", &out,
+    ]);
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(written.lines().count(), 51);
+}
+
+#[test]
+fn model_options_that_cannot_apply_get_a_clear_error() {
+    let folder = TempFolder::new("bad-model");
+    let data = folder.path("bookings.csv");
+    write_bookings(Path::new(&data), 50);
+    let metadata = folder.path("metadata.json");
+    let model = folder.path("model.srm");
+    run_ok(&["--quiet", "detect", &data, "--output", &metadata]);
+    let error_of = |extra: &[&str]| {
+        let mut args = vec![
+            "--quiet",
+            "fit",
+            &data,
+            "--metadata",
+            &metadata,
+            "--output",
+            &model,
+        ];
+        args.extend_from_slice(extra);
+        let failure = run(&args);
+        assert!(!failure.status.success());
+        String::from_utf8_lossy(&failure.stderr).into_owned()
+    };
+    let unknown = error_of(&["--model", "magic"]);
+    assert!(unknown.contains("unknown model 'magic'"), "{unknown}");
+    let epochs = error_of(&["--epochs", "3"]);
+    assert!(epochs.contains("doesn't train in epochs"), "{epochs}");
+}
+
+#[test]
 fn milestone_gate_the_full_workflow_runs_from_csv_to_report() {
     let folder = TempFolder::new("workflow");
     let data = folder.path("bookings.csv");

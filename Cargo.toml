@@ -43,10 +43,8 @@ thiserror = "2"
 # which would enable ndarray's BLAS option.
 faer = { version = "0.24", default-features = false, features = ["std", "linalg"] }
 ndarray = { version = "0.17", default-features = false, features = ["std"] }
+num-traits = "0.2"
 rayon = "1.12"
-
-# Neural network engine candidate, decided by the spike at milestone 7.
-burn = { version = "0.22", default-features = false, features = ["std", "ndarray", "autodiff"] }
 
 # PII generation
 fake = "5.1"
@@ -77,6 +75,10 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Neural models spend their time here, and tests train real ones.
+[profile.dev.package.synthroute-nn]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

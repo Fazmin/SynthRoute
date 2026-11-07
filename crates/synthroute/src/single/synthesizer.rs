@@ -18,6 +18,7 @@ use crate::processor::{
 };
 use crate::single::config::{CommonOptions, ModelConfig};
 use crate::single::copula::{CopulaModel, LearnedDistribution};
+use crate::single::tvae::TvaeModel;
 use crate::transforms::FormatOptions;
 
 /// How to draw rows.
@@ -59,6 +60,7 @@ const MAX_OVERDRAW: f64 = 20.0;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum FittedModel {
     Copula(CopulaModel),
+    Tvae(TvaeModel),
 }
 
 impl FittedModel {
@@ -71,6 +73,9 @@ impl FittedModel {
     ) -> Result<Encoded> {
         match self {
             FittedModel::Copula(model) => model.sample(rows, conditions, seed, job),
+            // This model can't fix a value directly, so conditions are met by keeping
+            // the rows that happen to match.
+            FittedModel::Tvae(model) => model.sample(rows, seed, job),
         }
     }
 }
@@ -246,6 +251,9 @@ impl Synthesizer {
         let model = match &self.config {
             ModelConfig::GaussianCopula(config) => {
                 FittedModel::Copula(CopulaModel::fit(&encoded, config, self.seed, job)?)
+            }
+            ModelConfig::Tvae(config) => {
+                FittedModel::Tvae(TvaeModel::fit(&encoded, config, self.seed, job)?)
             }
         };
         job.progress(1.0);
@@ -460,6 +468,7 @@ impl Synthesizer {
     pub fn learned_distributions(&self) -> Result<BTreeMap<String, LearnedDistribution>> {
         match &self.fitted()?.model {
             FittedModel::Copula(model) => Ok(model.learned_distributions()),
+            FittedModel::Tvae(_) => Ok(BTreeMap::new()),
         }
     }
 
@@ -467,6 +476,15 @@ impl Synthesizer {
     pub fn learned_correlation(&self, a: &str, b: &str) -> Option<f64> {
         match &self.fitted.as_ref()?.model {
             FittedModel::Copula(model) => model.correlation_between(a, b),
+            FittedModel::Tvae(_) => None,
+        }
+    }
+
+    /// The training loss at each epoch. Empty for a model that doesn't train in epochs.
+    pub fn loss_history(&self) -> &[f64] {
+        match self.fitted.as_ref().map(|fitted| &fitted.model) {
+            Some(FittedModel::Tvae(model)) => model.losses(),
+            _ => &[],
         }
     }
 

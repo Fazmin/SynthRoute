@@ -16,13 +16,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{ColorImage, ScreenshotCallback, ViewportCommand};
-use synthroute_app::{Screen, SynthRouteApp, ThemeChoice};
+use synthroute_app::{ModelChoice, Screen, SynthRouteApp, ThemeChoice};
 use synthroute_store::Store;
 
 /// Gives up if the whole walk takes longer than this.
 const TIME_LIMIT: Duration = Duration::from_secs(120);
 /// Frames to wait after a change before capturing, so layout has settled.
 const SETTLE_FRAMES: u32 = 12;
+/// Epochs to wait for before capturing the live chart, so it has a line to show.
+const LIVE_EPOCHS: usize = 12;
 /// A real frame has many colors. A blank or failed one has very few.
 const MIN_DISTINCT_COLORS: usize = 16;
 
@@ -35,6 +37,10 @@ enum Step {
     Data,
     QuickStart,
     Evaluate,
+    /// Starts a neural model, whose chart must repaint from a background thread.
+    StartTraining,
+    TrainingLive,
+    StopTraining,
     Finished,
 }
 
@@ -157,7 +163,11 @@ impl eframe::App for Walk {
             self.fail(&ctx, reason);
             return;
         }
-        if let Some(notice) = self.app.notice.clone() {
+        // Cancelling on purpose reports a note, and that isn't a problem.
+        if self.step != Step::StopTraining
+            && self.step != Step::Finished
+            && let Some(notice) = self.app.notice.clone()
+        {
             self.fail(
                 &ctx,
                 format!(
@@ -167,7 +177,10 @@ impl eframe::App for Walk {
             );
             return;
         }
-        if self.app.is_busy() || !self.capture_queue(&ctx) {
+        // Most steps wait for work to end, but these two act during it.
+        let during_work = matches!(self.step, Step::TrainingLive | Step::StopTraining);
+        let waits = self.app.is_busy() && !during_work;
+        if waits || !self.capture_queue(&ctx) {
             return;
         }
         match self.step {
@@ -200,8 +213,33 @@ impl eframe::App for Walk {
                         .is_some_and(|p| p.scores.is_some())
                 {
                     self.queue_shots("evaluate");
-                    self.advance(Step::Finished);
+                    self.advance(Step::StartTraining);
                 }
+            }
+            Step::StartTraining => {
+                if let Some(project) = self.app.project.as_mut() {
+                    project.train.model = ModelChoice::Tvae;
+                    project.train.tvae.epochs = 100_000;
+                }
+                self.app.screen = Screen::Train;
+                self.app.train();
+                self.advance(Step::TrainingLive);
+            }
+            Step::TrainingLive => {
+                let reported = self
+                    .app
+                    .job
+                    .as_ref()
+                    .and_then(|job| job.metrics.get("loss"))
+                    .map_or(0, Vec::len);
+                if reported >= LIVE_EPOCHS {
+                    self.queue_shots("training");
+                    self.advance(Step::StopTraining);
+                }
+            }
+            Step::StopTraining => {
+                self.app.cancel_job();
+                self.advance(Step::Finished);
             }
             Step::Finished => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
@@ -266,7 +304,7 @@ fn main() -> ExitCode {
         .expect("no thread panics holding this")
         .clone();
     match result {
-        Ok(saved) if saved.len() == 6 => {
+        Ok(saved) if saved.len() == 8 => {
             for line in saved {
                 println!("{line}");
             }
@@ -275,7 +313,7 @@ fn main() -> ExitCode {
         }
         Ok(saved) => {
             eprintln!(
-                "the window closed early, with {} of 6 captures: {saved:?}",
+                "the window closed early, with {} of 8 captures: {saved:?}",
                 saved.len()
             );
             ExitCode::FAILURE

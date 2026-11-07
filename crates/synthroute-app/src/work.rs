@@ -146,7 +146,7 @@ pub fn train_model(
 ) -> Result<TrainedModel> {
     make_parent_folder(model_path)?;
     match settings.model {
-        ModelChoice::GaussianCopula => {
+        ModelChoice::GaussianCopula | ModelChoice::Tvae => {
             let table = data
                 .get(active_table)
                 .ok_or_else(|| SynthError::UnknownTable(active_table.to_string()))?;

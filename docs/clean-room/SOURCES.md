@@ -68,10 +68,18 @@ Everything read to define SynthRoute's behavior. Add to this file whenever a new
 - Mehler, 1866. The expansion of a bivariate normal density in Hermite polynomials.
 - Albert, Chib. Bayesian Analysis of Binary and Polychotomous Response Data, 1993. Truncated normal data augmentation.
 - Hoff. Extending the Rank Likelihood for Semiparametric Copula Estimation, 2007.
+- Kingma, Ba. Adam: A Method for Stochastic Optimization, 2015.
+- He, Zhang, Ren, Sun. Delving Deep into Rectifiers, 2015. Initialization.
+- Saerens, Latinne, Decaestecker. Adjusting the Outputs of a Classifier to New a Priori Probabilities, 2002.
+- Menon, Jayasumana, Rawat, Jain, Veit, Kumar. Long-Tail Learning via Logit Adjustment, 2021.
+- Dai, Wipf. Diagnosing and Enhancing VAE Models, 2019. Tried, not adopted.
+- Ghosh, Sajjadi, Vergari, Black, Schölkopf. From Variational to Deterministic Autoencoders, 2020. Tried, not adopted.
+- Bowman, Vilnis, Vinyals, Dai, Jozefowicz, Bengio. Generating Sentences from a Continuous Space, 2016. KL annealing. Tried, not adopted.
 - Marsaglia, Tsang. A Simple Method for Generating Gamma Variables, 2000.
 
 **Rust ecosystem**
 - burn-autodiff: https://docs.rs/crate/burn-autodiff/latest
+- Burn 0.22.1 crates from crates.io, built and read for the engine spike (D-031). Not used in the code.
 - Candle backprop: https://docs.rs/candle-core/latest/aarch64-unknown-linux-gnu/src/candle_core/backprop.rs.html
 - Turso compatibility notes: https://github.com/tursodatabase/turso/blob/main/COMPAT.md
 - egui ThemePreference: https://docs.rs/egui/latest/egui/enum.ThemePreference.html

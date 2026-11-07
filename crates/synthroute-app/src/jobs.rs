@@ -160,9 +160,11 @@ pub fn describe_seconds(seconds: f64) -> String {
 pub fn output_summary(output: &JobOutput) -> String {
     match output {
         JobOutput::Loaded(files) => {
-            format!("Loaded {}", crate::app::table_count(files.tables.len()))
+            format!("Loaded {}", crate::app::plural(files.tables.len(), "table"))
         }
-        JobOutput::RulesFound { found, .. } => format!("Found {} possible rule(s)", found.len()),
+        JobOutput::RulesFound { found, .. } => {
+            format!("Found {}", crate::app::plural(found.len(), "possible rule"))
+        }
         JobOutput::Trained(model) => format!(
             "Trained {} on {} rows",
             model.handle.name(),
