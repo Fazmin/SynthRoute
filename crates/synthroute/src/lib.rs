@@ -6,6 +6,7 @@ pub mod multi;
 mod persist;
 pub mod processor;
 pub mod rules;
+pub mod sequential;
 pub mod single;
 pub mod split;
 pub mod transforms;
@@ -14,6 +15,7 @@ pub use constraints::{CompareOp, Constraint, CustomConstraint};
 pub use multi::{HmaConfig, MultiSynthesizer};
 pub use persist::{Kind as ModelKind, model_kind};
 pub use rules::{RuleFinderOptions, RuleSuggestion, find_rules};
+pub use sequential::{ParConfig, SequentialSynthesizer};
 pub use single::{
     CategoryEncoding, CommonOptions, Condition, CopulaGanConfig, CtganConfig, GaussianCopulaConfig,
     LearnedDistribution, LossSeries, ModelConfig, SampleOptions, Synthesizer, TvaeConfig,

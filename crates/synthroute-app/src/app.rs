@@ -82,6 +82,7 @@ pub struct Notice {
 const SAMPLE_ROWS: usize = 5000;
 /// Parent rows in the built-in linked sample data.
 const SAMPLE_STATIONS: usize = 300;
+const SAMPLE_MACHINES: usize = 200;
 
 /// The whole app.
 pub struct SynthRouteApp {
@@ -94,6 +95,8 @@ pub struct SynthRouteApp {
     pub runs: Vec<RunRow>,
     pub notice: Option<Notice>,
     pub job: Option<RunningJob>,
+    /// A table's schema to apply once its file has loaded.
+    pending_table_meta: Option<(String, synthroute::TableMeta)>,
     pub new_project_name: String,
     pub rename_buffer: Option<(i64, String)>,
     pub delete_confirm: Option<i64>,
@@ -127,6 +130,7 @@ impl SynthRouteApp {
             runs: Vec::new(),
             notice: None,
             job: None,
+            pending_table_meta: None,
             new_project_name: String::new(),
             rename_buffer: None,
             delete_confirm: None,
@@ -408,6 +412,29 @@ impl SynthRouteApp {
         }
     }
 
+    /// Adds the fictional sequential sample table to the project.
+    pub fn add_sequence_sample_data(&mut self) {
+        if self.project.is_none()
+            && let Err(error) = self.create_project("Machine readings sample")
+        {
+            self.notify(Tone::Bad, error.to_string());
+            return;
+        }
+        let Some(project) = &self.project else { return };
+        let folder = work::project_folder(&self.data_folder, project.id);
+        match work::write_sequence_sample_data(&folder, SAMPLE_MACHINES) {
+            Ok(path) => {
+                // Sequence keys can't be detected, so the sample's schema comes with it.
+                self.pending_table_meta = Some((
+                    synthroute::demo::MACHINE_READINGS.to_string(),
+                    synthroute::demo::machine_readings_meta(),
+                ));
+                self.add_files(vec![path]);
+            }
+            Err(error) => self.notify(Tone::Bad, error.to_string()),
+        }
+    }
+
     /// Adds the fictional linked sample tables to the project.
     pub fn add_linked_sample_data(&mut self) {
         if self.project.is_none()
@@ -615,6 +642,14 @@ impl SynthRouteApp {
             JobOutput::Loaded(files) => {
                 project.metadata = files.metadata;
                 project.findings.extend(files.findings);
+                if let Some((name, meta)) = self.pending_table_meta.take() {
+                    project
+                        .train
+                        .par
+                        .context
+                        .insert(name.clone(), ["site".to_string()].into_iter().collect());
+                    project.metadata.tables.insert(name, meta);
+                }
                 let first = files.tables.first().map(|(name, _)| name.clone());
                 for (name, table) in files.tables {
                     project.tables.insert(name, table);

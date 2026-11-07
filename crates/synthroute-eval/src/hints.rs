@@ -35,8 +35,54 @@ fn location(table: &str, column: &str) -> String {
     }
 }
 
-/// Hints from a quality report, weakest first.
+/// What made the rows being scored, so advice can suit it. This says nothing about how a
+/// model works, so scoring still shares no code with what it scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelFamily {
+    /// A model with a distribution per column, and no training epochs.
+    Statistical,
+    /// A model that trains over epochs.
+    Neural,
+    /// Rows from somewhere else, such as a file given on the command line.
+    Unknown,
+}
+
+impl ModelFamily {
+    fn number_advice(self) -> &'static str {
+        match self {
+            ModelFamily::Neural => "try more epochs, or a different model",
+            _ => {
+                "try a different distribution for this column, such as gaussian_kde, or a neural model if its values have several peaks"
+            }
+        }
+    }
+
+    fn category_advice(self) -> &'static str {
+        match self {
+            ModelFamily::Neural => "rare categories may need more training rows, or more epochs",
+            _ => {
+                "rare categories may need more training rows, or a neural model that conditions on categories"
+            }
+        }
+    }
+
+    fn link_advice(self) -> &'static str {
+        match self {
+            ModelFamily::Neural => {
+                "try more epochs, or add a rule if the link is a hard requirement"
+            }
+            _ => "try a neural model, or add a rule if the link is a hard requirement",
+        }
+    }
+}
+
+/// Hints from a quality report, weakest first, when what made the rows isn't known.
 pub fn quality_hints(report: &QualityReport) -> Vec<Hint> {
+    quality_hints_for(report, ModelFamily::Unknown)
+}
+
+/// Hints from a quality report, weakest first, with advice that suits the model.
+pub fn quality_hints_for(report: &QualityReport, family: ModelFamily) -> Vec<Hint> {
     let mut hints = Vec::new();
     let mut shapes: Vec<_> = report
         .column_shapes
@@ -46,9 +92,9 @@ pub fn quality_hints(report: &QualityReport) -> Vec<Hint> {
     shapes.sort_by(|a, b| a.score.total_cmp(&b.score));
     for shape in shapes.iter().take(HINTS_PER_SECTION) {
         let action = if shape.metric == "KSComplement" {
-            "try a different distribution for this column, such as gaussian_kde, or a neural model if its values have several peaks"
+            family.number_advice()
         } else {
-            "rare categories may need more training rows, or a neural model that conditions on categories"
+            family.category_advice()
         };
         hints.push(Hint {
             level: HintLevel::Improve,
@@ -69,10 +115,11 @@ pub fn quality_hints(report: &QualityReport) -> Vec<Hint> {
         hints.push(Hint {
             level: HintLevel::Improve,
             message: format!(
-                "The link between {} and {} is weaker than in the real data (score {:.2}): try a neural model, or add a rule if the link is a hard requirement.",
+                "The link between {} and {} is weaker than in the real data (score {:.2}): {}.",
                 location(&pair.table, &pair.column_a),
                 location(&pair.table, &pair.column_b),
-                pair.score
+                pair.score,
+                family.link_advice()
             ),
         });
     }
@@ -249,5 +296,53 @@ mod tests {
         let mut report = quality_report(&[("v", 0.1)], &[]);
         report.column_shapes[0].table = "t".to_string();
         assert!(quality_hints(&report)[0].message.contains("'t.v'"));
+    }
+
+    #[test]
+    fn advice_suits_the_model_that_made_the_rows() {
+        use crate::quality::{ColumnScore, PairScore};
+        let report = QualityReport {
+            overall: 0.5,
+            properties: Vec::new(),
+            column_shapes: vec![
+                ColumnScore {
+                    table: String::new(),
+                    column: "x".to_string(),
+                    metric: "KSComplement".to_string(),
+                    score: 0.5,
+                },
+                ColumnScore {
+                    table: String::new(),
+                    column: "c".to_string(),
+                    metric: "TVComplement".to_string(),
+                    score: 0.5,
+                },
+            ],
+            pair_trends: vec![PairScore {
+                table: String::new(),
+                column_a: "x".to_string(),
+                column_b: "c".to_string(),
+                metric: "ContingencySimilarity".to_string(),
+                score: 0.5,
+                real_strength: 0.9,
+            }],
+            cardinality: Vec::new(),
+            intertable_trends: Vec::new(),
+        };
+        let text = |family| {
+            quality_hints_for(&report, family)
+                .iter()
+                .map(|hint| hint.message.clone())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let neural = text(ModelFamily::Neural);
+        assert!(neural.contains("more epochs"), "{neural}");
+        assert!(!neural.contains("neural model"), "{neural}");
+        assert!(!neural.contains("gaussian_kde"), "{neural}");
+        let statistical = text(ModelFamily::Statistical);
+        assert!(statistical.contains("neural model"), "{statistical}");
+        assert!(!statistical.contains("epochs"), "{statistical}");
+        assert_eq!(text(ModelFamily::Unknown), statistical);
     }
 }

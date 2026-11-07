@@ -40,11 +40,25 @@ fn single_table_settings(ui: &mut Ui, project: &mut crate::state::Project, model
         });
     });
 
-    section(ui, "Fix some values");
-    muted(
+    fixed_values(
         ui,
+        settings,
+        modeled,
+        "Fix some values",
         "Generate only rows with these values. The other columns follow the patterns the model learned.",
     );
+}
+
+/// The list of columns held at a value while generating.
+fn fixed_values(
+    ui: &mut Ui,
+    settings: &mut crate::state::GenerateSettings,
+    columns: &[String],
+    title: &str,
+    explanation: &str,
+) {
+    section(ui, title);
+    muted(ui, explanation);
     let mut remove = None;
     for (index, row) in settings.conditions.iter_mut().enumerate() {
         ui.horizontal(|ui| {
@@ -56,7 +70,7 @@ fn single_table_settings(ui: &mut Ui, project: &mut crate::state::Project, model
                     row.column.as_str()
                 })
                 .show_ui(ui, |ui| {
-                    for column in modeled {
+                    for column in columns {
                         ui.selectable_value(&mut row.column, column.clone(), column);
                     }
                 })
@@ -75,6 +89,40 @@ fn single_table_settings(ui: &mut Ui, project: &mut crate::state::Project, model
     }
     if ui.button("Add a fixed value").clicked() {
         settings.conditions.push(ConditionRow::default());
+    }
+}
+
+fn sequence_settings(ui: &mut Ui, project: &mut crate::state::Project, context: &[String]) {
+    let settings = &mut project.generate;
+    ui.horizontal(|ui| {
+        labeled(ui, "Sequences", |ui| {
+            ui.add(
+                egui::DragValue::new(&mut settings.sequences)
+                    .range(0..=10_000_000)
+                    .speed(5),
+            )
+        });
+        muted(ui, "0 makes as many as the real data.");
+    });
+    ui.horizontal(|ui| {
+        labeled(ui, "Length", |ui| {
+            ui.add(egui::DragValue::new(&mut settings.sequence_length).range(0..=1_000_000))
+        });
+        muted(ui, "0 lets the model decide each sequence's length.");
+    });
+    ui.horizontal(|ui| {
+        labeled(ui, "Seed", |ui| {
+            ui.add(egui::DragValue::new(&mut settings.seed))
+        });
+    });
+    if !context.is_empty() {
+        fixed_values(
+            ui,
+            settings,
+            context,
+            "Fix a sequence's details",
+            "Every sequence gets these values, and its rows follow what the model learned about them.",
+        );
     }
 }
 
@@ -137,6 +185,10 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
             single_table_settings(ui, project, &modeled);
         }
         ModelHandle::Multi(_) => linked_table_settings(ui, project),
+        ModelHandle::Sequential(model) => {
+            let context = model.context_columns().to_vec();
+            sequence_settings(ui, project, &context);
+        }
     }
 
     if let Some(data) = &project.synthetic {

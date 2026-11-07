@@ -29,6 +29,15 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
         }
         muted(ui, "Fictional stations and their rentals.");
     });
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!app.is_busy(), egui::Button::new("Try sequences"))
+            .clicked()
+        {
+            app.add_sequence_sample_data();
+        }
+        muted(ui, "Fictional machines and their hourly readings.");
+    });
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         crate::widgets::labeled(ui, "New project", |ui| {

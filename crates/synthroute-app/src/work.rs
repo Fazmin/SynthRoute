@@ -7,20 +7,20 @@ use std::sync::Arc;
 
 use synthroute::split::train_holdout;
 use synthroute::{
-    ColumnMeta, Condition, Constraint, Dataset, Job, Metadata, ModelKind, MultiSynthesizer, Result,
-    RuleFinderOptions, SampleOptions, SynthError, Synthesizer, Table, TableMeta, Value, find_rules,
-    model_kind,
+    Column, ColumnMeta, Condition, Constraint, Dataset, Job, Metadata, ModelConfig, ModelKind,
+    MultiSynthesizer, Result, RuleFinderOptions, SampleOptions, SequentialSynthesizer, SynthError,
+    Synthesizer, Table, TableMeta, Value, find_rules, model_kind,
 };
 use synthroute_core::pii_radar::{PiiFinding, ScanOptions, scan_against_metadata};
 use synthroute_eval::{
-    AuditOptions, HintLevel, column_comparison, diagnostic, diagnostic_hints, pair_grid,
-    privacy_audit, quality, quality_hints,
+    AuditOptions, HintLevel, ModelFamily, column_comparison, diagnostic, diagnostic_hints,
+    pair_grid, privacy_audit, quality, quality_hints_for, sequential_report,
 };
 
 use crate::jobs::LoadedFiles;
 use crate::state::{
-    GenerateSettings, LoadedTable, ModelChoice, ModelHandle, Scores, TrainSettings, TrainedModel,
-    profile,
+    ConditionRow, GenerateSettings, LoadedTable, ModelChoice, ModelHandle, Scores, TrainSettings,
+    TrainedModel, profile,
 };
 
 /// A file's name without its extension, as a table name.
@@ -176,6 +176,26 @@ pub fn train_model(
                 holdout: holdout.map(one),
             })
         }
+        ModelChoice::Par => {
+            let table = data
+                .get(active_table)
+                .ok_or_else(|| SynthError::UnknownTable(active_table.to_string()))?;
+            let single = Metadata::single(active_table, metadata.table(active_table)?.clone());
+            let mut synthesizer =
+                SequentialSynthesizer::new(&single, settings.par_config(active_table))?
+                    .with_seed(settings.seed);
+            synthesizer.fit(table, job)?;
+            job.stage("Saving the model");
+            synthesizer.save(model_path)?;
+            Ok(TrainedModel {
+                handle: ModelHandle::Sequential(Arc::new(synthesizer)),
+                path: model_path.to_path_buf(),
+                train: [(active_table.to_string(), table.clone())]
+                    .into_iter()
+                    .collect(),
+                holdout: None,
+            })
+        }
         ModelChoice::MultiTable => {
             let tables: Vec<String> = metadata.tables.keys().cloned().collect();
             let mut synthesizer = MultiSynthesizer::new(metadata, settings.hma_config(&tables))?
@@ -201,6 +221,9 @@ pub fn train_model(
 /// Loads a saved model of any kind.
 pub fn load_model(path: &Path) -> Result<ModelHandle> {
     Ok(match model_kind(path)? {
+        ModelKind::Sequential => {
+            ModelHandle::Sequential(Arc::new(SequentialSynthesizer::load(path)?))
+        }
         ModelKind::MultiTable => ModelHandle::Multi(Arc::new(MultiSynthesizer::load(path)?)),
         _ => ModelHandle::Single(Arc::new(Synthesizer::load(path)?)),
     })
@@ -211,6 +234,7 @@ pub fn save_model(handle: &ModelHandle, path: &Path) -> Result<()> {
     match handle {
         ModelHandle::Single(model) => model.save(path),
         ModelHandle::Multi(model) => model.save(path),
+        ModelHandle::Sequential(model) => model.save(path),
     }
 }
 
@@ -225,6 +249,16 @@ pub fn model_matches_data(handle: &ModelHandle, train: &Dataset) -> bool {
     };
     match handle {
         ModelHandle::Single(model) => {
+            let Ok((name, _)) = metadata.only_table() else {
+                return false;
+            };
+            train
+                .get(name)
+                .and_then(|table| fingerprint(name, table))
+                .as_deref()
+                == model.data_fingerprint()
+        }
+        ModelHandle::Sequential(model) => {
             let Ok((name, _)) = metadata.only_table() else {
                 return false;
             };
@@ -291,7 +325,39 @@ pub fn generate_rows(
         ModelHandle::Multi(synthesizer) => {
             synthesizer.sample_scale(settings.scale, settings.seed, job)
         }
+        ModelHandle::Sequential(synthesizer) => {
+            let table = generate_sequences(synthesizer, settings, job)?;
+            Ok([(synthesizer.table_name().to_string(), table)]
+                .into_iter()
+                .collect())
+        }
     }
+}
+
+/// Generates sequences, holding any context values the Generate screen fixes.
+fn generate_sequences(
+    synthesizer: &SequentialSynthesizer,
+    settings: &GenerateSettings,
+    job: &Job,
+) -> Result<Table> {
+    let count = (settings.sequences > 0).then_some(settings.sequences);
+    let length = (settings.sequence_length > 0).then_some(settings.sequence_length);
+    let fixed: Vec<&ConditionRow> = settings
+        .conditions
+        .iter()
+        .filter(|row| !row.column.is_empty())
+        .collect();
+    if fixed.is_empty() {
+        return synthesizer.sample_with_length(count, length, settings.seed, job);
+    }
+    let rows = count
+        .or(synthesizer.trained_sequences())
+        .ok_or(SynthError::NotFitted)?;
+    let columns = fixed
+        .iter()
+        .map(|row| Column::string(&row.column, vec![Some(row.value.clone()); rows]))
+        .collect();
+    synthesizer.sample_from_context(&Table::new(columns)?, length, settings.seed, job)
 }
 
 /// Scores generated data against the real rows, for quality, validity and privacy.
@@ -346,8 +412,25 @@ pub fn score(model: &TrainedModel, synthetic: &Dataset, job: &Job) -> Result<Sco
             pair.table.clear();
         }
     }
+    let sequential_scores = match &model.handle {
+        ModelHandle::Sequential(_) => {
+            let (name, meta) = metadata.only_table()?;
+            let real = model
+                .train
+                .get(name)
+                .ok_or_else(|| SynthError::UnknownTable(name.to_string()))?;
+            let generated = synthetic
+                .get(name)
+                .ok_or_else(|| SynthError::UnknownTable(name.to_string()))?;
+            Some(sequential_report(real, generated, meta)?)
+        }
+        _ => None,
+    };
     let mut hints = diagnostic_hints(&diagnostic_report);
-    hints.extend(quality_hints(&quality_report));
+    hints.extend(quality_hints_for(
+        &quality_report,
+        model_family(&model.handle),
+    ));
     hints.sort_by_key(|hint| hint.level);
     // "All passed" and "no weak spots" only matter when they're the whole story.
     if hints.iter().any(|hint| hint.level != HintLevel::Good) {
@@ -360,7 +443,20 @@ pub fn score(model: &TrainedModel, synthetic: &Dataset, job: &Job) -> Result<Sco
         hints,
         comparisons,
         pairs,
+        sequential: sequential_scores,
     })
+}
+
+/// What kind of advice suits this model.
+fn model_family(handle: &ModelHandle) -> ModelFamily {
+    match handle {
+        ModelHandle::Sequential(_) => ModelFamily::Neural,
+        ModelHandle::Multi(_) => ModelFamily::Statistical,
+        ModelHandle::Single(model) => match model.parameters() {
+            ModelConfig::GaussianCopula(_) => ModelFamily::Statistical,
+            _ => ModelFamily::Neural,
+        },
+    }
 }
 
 fn is_foreign_key(metadata: &Metadata, table: &str, column: &str) -> bool {
@@ -393,6 +489,16 @@ pub fn write_linked_sample_data(folder: &Path, stations: usize) -> Result<Vec<Pa
     Ok(write_tables(&data, &metadata, folder, "")?
         .into_values()
         .collect())
+}
+
+/// Writes the fictional sequential sample to a file, so it behaves like any other data.
+pub fn write_sequence_sample_data(folder: &Path, machines: usize) -> Result<PathBuf> {
+    let (table, metadata) = synthroute::demo::machine_readings(machines, 7);
+    std::fs::create_dir_all(folder).map_err(|e| SynthError::io(folder.display().to_string(), e))?;
+    let path = folder.join(format!("{}.csv", synthroute::demo::MACHINE_READINGS));
+    let (_, meta) = metadata.only_table()?;
+    table.write_csv(&path, Some(meta))?;
+    Ok(path)
 }
 
 /// Writes the fictional sample dataset to a file, so it behaves like any other data.

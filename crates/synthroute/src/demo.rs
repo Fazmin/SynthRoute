@@ -10,6 +10,81 @@ use crate::constraints::Constraint;
 
 /// The sample table's name.
 pub const BIKE_RENTALS: &str = "bike_rentals";
+/// The sequential sample table's name.
+pub const MACHINE_READINGS: &str = "machine_readings";
+
+/// The sequential sample's metadata, since sequence keys can't be detected from the data.
+pub fn machine_readings_meta() -> TableMeta {
+    TableMeta {
+        sequence_key: Some("machine_id".to_string()),
+        sequence_index: Some("read_at".to_string()),
+        columns: [
+            ("machine_id", ColumnMeta::id()),
+            ("read_at", ColumnMeta::datetime(DEFAULT_DATETIME_FORMAT)),
+            ("site", ColumnMeta::categorical()),
+            ("temperature", ColumnMeta::numerical()),
+            ("alarms", ColumnMeta::numerical()),
+            ("status", ColumnMeta::categorical()),
+        ]
+        .into_iter()
+        .map(|(name, meta)| (name.to_string(), meta))
+        .collect(),
+        ..TableMeta::default()
+    }
+}
+
+/// Fictional machines and their hourly readings. Patterns a model should find: each
+/// machine's temperature drifts from reading to reading around its site's level, status
+/// tends to stay as it was, and machines have different numbers of readings.
+pub fn machine_readings(machines: usize, seed: u64) -> (Table, Metadata) {
+    let mut rng = SynthRng::keyed(seed, "demo-machines");
+    let first_day = parse_datetime("2024-04-01 00:00:00", DEFAULT_DATETIME_FORMAT).unwrap_or(0);
+    let (mut ids, mut times, mut sites, mut temperatures, mut alarms, mut statuses) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    for machine in 0..machines {
+        let readings = 6 + rng.below(25);
+        let (site, level) = if rng.bernoulli(0.6) {
+            ("foundry", 74.0)
+        } else {
+            ("bakery", 41.0)
+        };
+        let mut drift = 2.0 * rng.normal();
+        let mut running = rng.bernoulli(0.8);
+        let start = first_day + rng.below(24 * 30) as i64 * 3_600_000_000;
+        for reading in 0..readings {
+            ids.push(Some(format!("MX-{:04}", machine + 1)));
+            times.push(Some(start + reading as i64 * 3_600_000_000));
+            sites.push(Some(site.to_string()));
+            let temperature = level + drift - if running { 0.0 } else { 6.0 };
+            temperatures.push(Some((temperature * 10.0).round() / 10.0));
+            alarms.push(Some(rng.poisson(if running { 0.4 } else { 1.5 }) as f64));
+            statuses.push(Some(if running { "running" } else { "idle" }.to_string()));
+            drift = 0.9 * drift + 0.9 * rng.normal();
+            if rng.bernoulli(0.12) {
+                running = !running;
+            }
+        }
+    }
+    let table = Table::new(vec![
+        Column::string("machine_id", ids),
+        Column::new("read_at", synthroute_core::ColumnData::Time(times)),
+        Column::string("site", sites),
+        Column::num("temperature", temperatures),
+        Column::num("alarms", alarms),
+        Column::string("status", statuses),
+    ])
+    .expect("every column has one value per reading");
+    (
+        table,
+        Metadata::single(MACHINE_READINGS, machine_readings_meta()),
+    )
+}
 
 /// Fictional bike share rentals. Patterns a model should find: riders on a plan take
 /// shorter trips, electric bikes cost more, price follows duration and bike type,

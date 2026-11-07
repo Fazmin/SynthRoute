@@ -12,11 +12,12 @@ use serde::{Deserialize, Serialize};
 use synthroute::{
     CategoryEncoding, CommonOptions, Constraint, CopulaGanConfig, CtganConfig, Dataset,
     DistributionKind, GaussianCopulaConfig, HmaConfig, Metadata, ModelConfig, MultiSynthesizer,
-    RuleSuggestion, Synthesizer, Table, TvaeConfig,
+    ParConfig, RuleSuggestion, SequentialSynthesizer, Synthesizer, Table, TvaeConfig,
 };
 use synthroute_core::pii_radar::PiiFinding;
 use synthroute_eval::{
     ColumnComparison, DiagnosticReport, Hint, PairGrid, PrivacyAudit, QualityReport,
+    SequentialReport,
 };
 
 /// The steps of the route, in order.
@@ -108,13 +109,17 @@ pub enum ModelChoice {
     Tvae,
     Ctgan,
     CopulaGan,
+    Par,
 }
 
 impl ModelChoice {
-    /// The models that fit a project with this many tables.
-    pub fn available(tables: usize) -> &'static [ModelChoice] {
+    /// The models that fit a project with this many tables. A table of sequences needs
+    /// the sequential model, since the others would treat its rows as unrelated.
+    pub fn available(tables: usize, sequential: bool) -> &'static [ModelChoice] {
         if tables > 1 {
             &[ModelChoice::MultiTable]
+        } else if sequential {
+            &[ModelChoice::Par]
         } else {
             &[
                 ModelChoice::GaussianCopula,
@@ -132,6 +137,7 @@ impl ModelChoice {
             ModelChoice::Tvae => "TVAE",
             ModelChoice::Ctgan => "CTGAN",
             ModelChoice::CopulaGan => "CopulaGAN (experimental)",
+            ModelChoice::Par => "PAR",
         }
     }
 
@@ -153,12 +159,20 @@ impl ModelChoice {
             ModelChoice::CopulaGan => {
                 "CTGAN, after first reshaping each number through its own learned distribution. Experimental, so compare it against CTGAN before relying on it."
             }
+            ModelChoice::Par => {
+                "A neural network for ordered rows. It learns each row from the one before it, how long sequences run, and how each sequence's fixed details shape it."
+            }
         }
     }
 
     /// Whether this model can hold back rows to test for memorization.
     pub fn supports_holdout(self) -> bool {
-        self != ModelChoice::MultiTable
+        !matches!(self, ModelChoice::MultiTable | ModelChoice::Par)
+    }
+
+    /// Whether rules apply to this model.
+    pub fn supports_rules(self) -> bool {
+        self != ModelChoice::Par
     }
 
     /// Whether this model learns a kernel density shape.
@@ -210,6 +224,36 @@ impl Default for TvaeSettings {
             l2scale: defaults.l2scale,
             loss_factor: defaults.loss_factor,
             enforce_rounding: defaults.common.enforce_rounding,
+        }
+    }
+}
+
+/// PAR's settings on the Train screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParSettings {
+    pub epochs: usize,
+    pub sample_size: usize,
+    /// 0 trains on whole sequences.
+    pub segment_size: usize,
+    pub hidden_size: usize,
+    pub learning_rate: f64,
+    pub batch_size: usize,
+    /// Columns that stay the same through a sequence, by table.
+    pub context: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Default for ParSettings {
+    fn default() -> Self {
+        let defaults = ParConfig::default();
+        Self {
+            epochs: defaults.epochs,
+            sample_size: defaults.sample_size,
+            segment_size: 0,
+            hidden_size: defaults.hidden_size,
+            learning_rate: defaults.learning_rate,
+            batch_size: defaults.batch_size,
+            context: BTreeMap::new(),
         }
     }
 }
@@ -294,6 +338,7 @@ pub struct TrainSettings {
     pub max_extended_columns: usize,
     pub tvae: TvaeSettings,
     pub ctgan: CtganSettings,
+    pub par: ParSettings,
 }
 
 impl Default for TrainSettings {
@@ -313,6 +358,7 @@ impl Default for TrainSettings {
             max_extended_columns: HmaConfig::default().max_extended_columns,
             tvae: TvaeSettings::default(),
             ctgan: CtganSettings::default(),
+            par: ParSettings::default(),
         }
     }
 }
@@ -347,6 +393,25 @@ impl TrainSettings {
             }
         }
         None
+    }
+
+    /// The library settings for a sequential model.
+    pub fn par_config(&self, table: &str) -> ParConfig {
+        let par = &self.par;
+        ParConfig {
+            common: self.common_options(table, self.enforce_rounding),
+            context_columns: par
+                .context
+                .get(table)
+                .map(|columns| columns.iter().cloned().collect())
+                .unwrap_or_default(),
+            epochs: par.epochs,
+            sample_size: par.sample_size,
+            segment_size: (par.segment_size > 0).then_some(par.segment_size),
+            hidden_size: par.hidden_size,
+            learning_rate: par.learning_rate,
+            batch_size: par.batch_size,
+        }
     }
 
     fn ctgan_config(&self, table: &str) -> CtganConfig {
@@ -472,6 +537,10 @@ pub struct GenerateSettings {
     pub batch_size: usize,
     pub max_tries: usize,
     pub conditions: Vec<ConditionRow>,
+    /// For sequences: how many. 0 makes as many as the real data.
+    pub sequences: usize,
+    /// For sequences: a fixed length. 0 lets the model decide.
+    pub sequence_length: usize,
 }
 
 impl Default for GenerateSettings {
@@ -483,6 +552,8 @@ impl Default for GenerateSettings {
             batch_size: 0,
             max_tries: 100,
             conditions: Vec::new(),
+            sequences: 0,
+            sequence_length: 0,
         }
     }
 }
@@ -492,6 +563,7 @@ impl Default for GenerateSettings {
 pub enum ModelHandle {
     Single(Arc<Synthesizer>),
     Multi(Arc<MultiSynthesizer>),
+    Sequential(Arc<SequentialSynthesizer>),
 }
 
 impl ModelHandle {
@@ -499,6 +571,7 @@ impl ModelHandle {
         match self {
             ModelHandle::Single(model) => model.parameters().name(),
             ModelHandle::Multi(_) => "Linked tables (HMA)",
+            ModelHandle::Sequential(_) => "PAR",
         }
     }
 
@@ -506,6 +579,7 @@ impl ModelHandle {
         match self {
             ModelHandle::Single(model) => model.metadata(),
             ModelHandle::Multi(model) => model.metadata(),
+            ModelHandle::Sequential(model) => model.metadata(),
         }
     }
 }
@@ -544,6 +618,8 @@ pub struct Scores {
     /// Chart data, by table.
     pub comparisons: BTreeMap<String, Vec<ColumnComparison>>,
     pub pairs: BTreeMap<String, PairGrid>,
+    /// Sequence lengths and per-sequence statistics, for a sequential model.
+    pub sequential: Option<SequentialReport>,
 }
 
 /// One entry in a saved project's list of tables.
@@ -684,8 +760,18 @@ impl Project {
     }
 
     /// Keeps the chosen model in step with the number of tables.
+    /// The models that fit this project's tables and schema.
+    pub fn available_models(&self) -> &'static [ModelChoice] {
+        let sequential = self
+            .metadata
+            .tables
+            .values()
+            .any(|meta| meta.sequence_key.is_some());
+        ModelChoice::available(self.tables.len(), sequential)
+    }
+
     pub fn settle_model_choice(&mut self) {
-        let available = ModelChoice::available(self.tables.len());
+        let available = self.available_models();
         if !available.contains(&self.train.model) {
             self.train.model = available[0];
         }

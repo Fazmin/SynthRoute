@@ -9,14 +9,14 @@ use serde::Serialize;
 use synthroute::{
     ColumnMeta, Condition, Constraint, CopulaGanConfig, CtganConfig, DistributionKind,
     GaussianCopulaConfig, HmaConfig, Job, Metadata, ModelConfig, ModelKind, MultiSynthesizer,
-    RuleFinderOptions, SampleOptions, SynthError, Synthesizer, Table, TvaeConfig, find_rules,
-    model_kind,
+    ParConfig, RuleFinderOptions, SampleOptions, SequentialSynthesizer, SynthError, Synthesizer,
+    Table, TvaeConfig, find_rules, model_kind,
 };
 use synthroute_core::pii_radar::{ScanOptions, scan_against_metadata, scan_table};
 use synthroute_core::{Dataset, JobEvent};
 use synthroute_eval::{
     AuditOptions, diagnostic, diagnostic_hints, diagnostic_single, privacy_audit, quality,
-    quality_hints, quality_single, score_band,
+    quality_hints, quality_single, score_band, sequential_report,
 };
 
 type CliResult<T> = Result<T, SynthError>;
@@ -91,7 +91,8 @@ enum Command {
         /// Full model settings as JSON. Takes priority over the options below.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// The single-table model: gaussian_copula, tvae, ctgan or copula_gan.
+        /// The single-table model: gaussian_copula, tvae, ctgan, copula_gan, or par for
+        /// a table with a sequence key.
         #[arg(long, default_value = "gaussian_copula")]
         model: String,
         /// Default distribution for the Gaussian copula.
@@ -100,6 +101,9 @@ enum Command {
         /// Passes through the data, for a neural model.
         #[arg(long)]
         epochs: Option<usize>,
+        /// For par: a column that stays the same through a sequence. Can be repeated.
+        #[arg(long = "context")]
+        context: Vec<String>,
         /// Rules as JSON. For one table, a list of rules, as written by
         /// `find-rules --output`. For several, an object of lists, by table.
         #[arg(long)]
@@ -114,6 +118,10 @@ enum Command {
         /// Rows to generate, for a single-table model.
         #[arg(long, short)]
         rows: Option<usize>,
+        /// Sequences to generate, for a sequential model. As many as the real data if
+        /// not given.
+        #[arg(long)]
+        sequences: Option<usize>,
         /// Multiplies the row count of top-level tables, for a multi-table model.
         #[arg(long, default_value_t = 1.0)]
         scale: f64,
@@ -250,6 +258,7 @@ fn run(command: Command, job: &Job) -> CliResult<()> {
             model,
             distribution,
             epochs,
+            context,
             rules,
             seed,
         } => fit(
@@ -261,6 +270,7 @@ fn run(command: Command, job: &Job) -> CliResult<()> {
                 model,
                 distribution,
                 epochs,
+                context,
             },
             rules.as_deref(),
             seed,
@@ -269,6 +279,7 @@ fn run(command: Command, job: &Job) -> CliResult<()> {
         Command::Sample {
             model,
             rows,
+            sequences,
             scale,
             output,
             conditions,
@@ -277,6 +288,7 @@ fn run(command: Command, job: &Job) -> CliResult<()> {
             max_tries,
         } => match model_kind(&model)? {
             ModelKind::MultiTable => sample_multi(&model, scale, &output, seed, job),
+            ModelKind::Sequential => sample_sequences(&model, sequences, &output, seed, job),
             _ => sample(
                 &model,
                 rows.ok_or_else(|| {
@@ -438,6 +450,44 @@ fn read_text(path: &Path) -> CliResult<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn fit_sequential(
+    inputs: &[PathBuf],
+    metadata: &Metadata,
+    output: &Path,
+    choice: &ModelOptions,
+    seed: u64,
+    job: &Job,
+) -> CliResult<()> {
+    let [input] = inputs else {
+        return Err(SynthError::Config(format!(
+            "a sequential model trains on one table, but {} files were given",
+            inputs.len()
+        )));
+    };
+    let config = match &choice.config {
+        Some(path) => serde_json::from_str::<ParConfig>(&read_text(path)?)?,
+        None => {
+            let defaults = ParConfig::default();
+            ParConfig {
+                epochs: choice.epochs.unwrap_or(defaults.epochs),
+                context_columns: choice.context.clone(),
+                ..defaults
+            }
+        }
+    };
+    let mut synthesizer = SequentialSynthesizer::new(metadata, config)?.with_seed(seed);
+    let table = Table::read_csv(input)?;
+    synthesizer.fit(&table, job)?;
+    synthesizer.save(output)?;
+    println!(
+        "Trained on {} sequences, {} rows. Saved the model to {}.",
+        synthesizer.trained_sequences().unwrap_or(0),
+        table.nrows(),
+        output.display()
+    );
+    Ok(())
+}
+
 /// The model options on `fit`.
 struct ModelOptions {
     /// Full settings as JSON, which take priority over the others.
@@ -445,6 +495,7 @@ struct ModelOptions {
     model: String,
     distribution: String,
     epochs: Option<usize>,
+    context: Vec<String>,
 }
 
 impl ModelOptions {
@@ -484,7 +535,7 @@ impl ModelOptions {
                 ..CopulaGanConfig::default()
             })),
             other => Err(SynthError::Config(format!(
-                "unknown model '{other}'. Use gaussian_copula, tvae, ctgan or copula_gan."
+                "unknown model '{other}'. Use gaussian_copula, tvae, ctgan, copula_gan or par."
             ))),
         }
     }
@@ -517,6 +568,9 @@ fn fit(
             seed,
             job,
         );
+    }
+    if choice.model == "par" {
+        return fit_sequential(inputs, &metadata, output, choice, seed, job);
     }
     let [input] = inputs else {
         return Err(SynthError::Config(format!(
@@ -583,6 +637,22 @@ fn fit_multi(
     Ok(())
 }
 
+fn sample_sequences(
+    model: &Path,
+    sequences: Option<usize>,
+    output: &Path,
+    seed: u64,
+    job: &Job,
+) -> CliResult<()> {
+    let synthesizer = SequentialSynthesizer::load(model)?;
+    let table = synthesizer.sample(sequences, seed, job)?;
+    let metadata = synthesizer.metadata();
+    let (_, meta) = metadata.only_table()?;
+    table.write_csv(output, Some(meta))?;
+    println!("Wrote {} rows to {}.", table.nrows(), output.display());
+    Ok(())
+}
+
 fn sample_multi(model: &Path, scale: f64, output: &Path, seed: u64, job: &Job) -> CliResult<()> {
     let synthesizer = MultiSynthesizer::load(model)?;
     let data = synthesizer.sample_scale(scale, seed, job)?;
@@ -629,6 +699,8 @@ fn sample(
 struct EvaluationOutput<'a> {
     quality: &'a synthroute_eval::QualityReport,
     diagnostic: &'a synthroute_eval::DiagnosticReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequences: Option<&'a synthroute_eval::SequentialReport>,
 }
 
 fn evaluate(
@@ -659,11 +731,34 @@ fn evaluate(
             diagnostic(&real, &synthetic, &metadata)?,
         )
     };
+    let sequences = match metadata.only_table() {
+        Ok((_, meta)) if meta.sequence_key.is_some() => {
+            let first = |data: &Dataset| {
+                data.values()
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| SynthError::Data("no CSV data was found".to_string()))
+            };
+            Some(sequential_report(
+                &first(&real)?,
+                &first(&synthetic)?,
+                meta,
+            )?)
+        }
+        _ => None,
+    };
     if json {
         return print_json(&EvaluationOutput {
             quality: &quality_report,
             diagnostic: &diagnostic_report,
+            sequences: sequences.as_ref(),
         });
+    }
+    if let Some(report) = &sequences {
+        println!("Sequences: {:.1}%", report.overall * 100.0);
+        if let Some(lengths) = report.sequence_length {
+            println!("  Lengths: {:.1}%", lengths * 100.0);
+        }
     }
     println!(
         "Quality: {:.1}% ({})",

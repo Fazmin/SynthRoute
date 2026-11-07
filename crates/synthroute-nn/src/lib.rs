@@ -11,6 +11,6 @@ pub mod optim;
 pub mod tape;
 
 pub use critic::Critic;
-pub use layers::{BatchNorm, Bound, Linear, ParamId, Params};
+pub use layers::{BatchNorm, Bound, Gru, Linear, ParamId, Params, swish};
 pub use optim::{Adam, AdamOptions};
 pub use tape::{Grads, Real, Tape, Var};

@@ -96,6 +96,62 @@ fn neural_models_train_and_sample_from_the_command_line() {
 }
 
 #[test]
+fn sequences_train_sample_and_score_from_the_command_line() {
+    let folder = TempFolder::new("par");
+    let data = folder.path("readings.csv");
+    let (table, metadata) = synthroute::demo::machine_readings(40, 1);
+    let meta_path = folder.path("metadata.json");
+    metadata.save(&meta_path).unwrap();
+    let (_, meta) = metadata.only_table().unwrap();
+    table.write_csv(Path::new(&data), Some(meta)).unwrap();
+    let model = folder.path("model.srm");
+    let out = folder.path("out.csv");
+    let fitted = run_ok(&[
+        "--quiet",
+        "fit",
+        &data,
+        "--metadata",
+        &meta_path,
+        "--output",
+        &model,
+        "--model",
+        "par",
+        "--epochs",
+        "3",
+        "--context",
+        "site",
+    ]);
+    assert!(fitted.contains("Trained on 40 sequences"), "{fitted}");
+    run_ok(&[
+        "--quiet",
+        "sample",
+        &model,
+        "--sequences",
+        "7",
+        "--output",
+        &out,
+    ]);
+    let written = std::fs::read_to_string(&out).unwrap();
+    let keys: std::collections::BTreeSet<&str> = written
+        .lines()
+        .skip(1)
+        .map(|line| line.split(',').next().unwrap())
+        .collect();
+    assert_eq!(keys.len(), 7);
+    let scored = run_ok(&[
+        "--quiet",
+        "evaluate",
+        "--real",
+        &data,
+        "--synthetic",
+        &out,
+        "--metadata",
+        &meta_path,
+    ]);
+    assert!(scored.contains("Sequences:"), "{scored}");
+}
+
+#[test]
 fn model_options_that_cannot_apply_get_a_clear_error() {
     let folder = TempFolder::new("bad-model");
     let data = folder.path("bookings.csv");

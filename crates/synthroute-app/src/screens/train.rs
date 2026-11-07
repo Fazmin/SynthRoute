@@ -2,7 +2,7 @@
 
 use egui::{RichText, Ui};
 use egui_plot::{Legend, Line, Plot, PlotPoints, log_grid_spacer};
-use synthroute::{CategoryEncoding, DistributionKind, Sdtype};
+use synthroute::{CategoryEncoding, DistributionKind, LossSeries, Sdtype};
 
 use crate::app::SynthRouteApp;
 use crate::state::{ModelChoice, ModelHandle, Project, Screen};
@@ -200,6 +200,78 @@ fn setting_row(ui: &mut Ui, name: &str, add: &mut dyn FnMut(&mut Ui) -> egui::Re
     let label = ui.label(name);
     add(ui).labelled_by(label.id);
     ui.end_row();
+}
+
+fn par_settings(ui: &mut Ui, project: &mut Project) {
+    let active = project.active_table_name().unwrap_or_default();
+    let columns: Vec<String> = project
+        .metadata
+        .tables
+        .get(&active)
+        .map(|meta| {
+            meta.columns
+                .iter()
+                .filter(|(name, column)| {
+                    !meta.is_key(name)
+                        && meta.sequence_index.as_deref() != Some(name.as_str())
+                        && (column.sdtype.is_continuous() || column.sdtype.is_discrete())
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let par = &mut project.train.par;
+    ui.horizontal(|ui| {
+        labeled(ui, "Epochs", |ui| {
+            ui.add(egui::DragValue::new(&mut par.epochs).range(1..=100_000))
+        });
+        muted(
+            ui,
+            "Passes through the data. More can learn finer patterns, and take longer.",
+        );
+    });
+    ui.add_space(4.0);
+    ui.label("Details that stay the same through a sequence:");
+    let chosen = par.context.entry(active).or_default();
+    ui.horizontal_wrapped(|ui| {
+        for column in &columns {
+            let mut ticked = chosen.contains(column);
+            if ui.checkbox(&mut ticked, column).changed() {
+                if ticked {
+                    chosen.insert(column.clone());
+                } else {
+                    chosen.remove(column);
+                }
+            }
+        }
+    });
+    egui::CollapsingHeader::new("Network settings").show(ui, |ui| {
+        egui::Grid::new("par-settings")
+            .num_columns(2)
+            .spacing([18.0, 4.0])
+            .show(ui, |ui| {
+                setting_row(ui, "Candidates per row", &mut |ui| {
+                    ui.add(egui::DragValue::new(&mut par.sample_size).range(1..=1000))
+                });
+                setting_row(ui, "Segment size (0 for none)", &mut |ui| {
+                    ui.add(egui::DragValue::new(&mut par.segment_size).range(0..=1_000_000))
+                });
+                setting_row(ui, "Hidden size", &mut |ui| {
+                    ui.add(egui::DragValue::new(&mut par.hidden_size).range(1..=4096))
+                });
+                setting_row(ui, "Sequences per step", &mut |ui| {
+                    ui.add(egui::DragValue::new(&mut par.batch_size).range(1..=100_000))
+                });
+                setting_row(ui, "Learning rate", &mut |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut par.learning_rate)
+                            .speed(1e-4)
+                            .range(1e-6..=1.0)
+                            .max_decimals(6),
+                    )
+                });
+            });
+    });
 }
 
 fn ctgan_settings(ui: &mut Ui, project: &mut Project) {
@@ -457,10 +529,18 @@ fn current_model_section(ui: &mut Ui, project: &Project, export: &mut bool) {
     if ui.button("Save a copy of the model").clicked() {
         *export = true;
     }
-    if let ModelHandle::Single(synthesizer) = &model.handle {
-        let series: Vec<(String, Vec<[f64; 2]>)> = synthesizer
-            .loss_history()
+    let history = match &model.handle {
+        ModelHandle::Single(synthesizer) => synthesizer.loss_history(),
+        ModelHandle::Sequential(synthesizer) => vec![LossSeries {
+            name: "Loss",
+            values: synthesizer.loss_history().to_vec(),
+        }],
+        ModelHandle::Multi(_) => Vec::new(),
+    };
+    {
+        let series: Vec<(String, Vec<[f64; 2]>)> = history
             .into_iter()
+            .filter(|series| !series.values.is_empty())
             .map(|series| {
                 let points = series
                     .values
@@ -494,6 +574,7 @@ fn current_model_section(ui: &mut Ui, project: &Project, export: &mut bool) {
     let learned = match &model.handle {
         ModelHandle::Single(synthesizer) => synthesizer.learned_distributions(),
         ModelHandle::Multi(synthesizer) => synthesizer.learned_distributions(&active),
+        ModelHandle::Sequential(_) => Ok(Default::default()),
     };
     if let Ok(learned) = learned
         && !learned.is_empty()
@@ -575,8 +656,17 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
         ui.add_space(6.0);
     }
 
+    if !project.train.model.supports_rules() && project.rule_count() > 0 {
+        message(
+            ui,
+            Tone::Warn,
+            "This model doesn't use rules, so the rules you added won't apply to its rows.",
+        );
+        ui.add_space(6.0);
+    }
+
     section(ui, "Model");
-    for choice in ModelChoice::available(project.tables.len()) {
+    for choice in project.available_models() {
         ui.radio_value(
             &mut project.train.model,
             *choice,
@@ -595,6 +685,7 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
             copula_settings(ui, project);
         }
         ModelChoice::GaussianCopula | ModelChoice::MultiTable => copula_settings(ui, project),
+        ModelChoice::Par => par_settings(ui, project),
     }
     egui::CollapsingHeader::new("More settings")
         .default_open(false)

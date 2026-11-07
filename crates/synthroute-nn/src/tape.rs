@@ -10,6 +10,7 @@ use ndarray::{Array2, ArrayView2, Axis, Ix2, NdFloat, s};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use synthroute_stats::special::{digamma, ln_gamma};
 
 /// A floating-point type the engine can run on. Models train in f32. Gradient checks
 /// use f64, where finite differences are accurate enough to catch a wrong formula.
@@ -95,6 +96,8 @@ enum Op<F> {
     Ln(usize),
     Square(usize),
     Sqrt(usize),
+    Softplus(usize),
+    LnGamma(usize),
     LogSoftmax(usize),
     Narrow(usize, usize, usize),
     ConcatColumns(Vec<usize>),
@@ -278,6 +281,23 @@ impl<F: Real> Tape<F> {
         self.unary(a, value, Op::Sqrt(a.0))
     }
 
+    /// `ln(1 + eˣ)`, computed so that a large `x` can't overflow.
+    pub fn softplus(&mut self, a: Var) -> Var {
+        let value = self.nodes[a.0].value.mapv(|v| {
+            // Beyond this, the result equals `x` to f64 precision.
+            if v > F::of(40.0) { v } else { v.exp().ln_1p() }
+        });
+        self.unary(a, value, Op::Softplus(a.0))
+    }
+
+    /// The log of the gamma function, for positive values.
+    pub fn ln_gamma(&mut self, a: Var) -> Var {
+        let value = self.nodes[a.0]
+            .value
+            .mapv(|v| F::of(ln_gamma(Real::to_f64(v))));
+        self.unary(a, value, Op::LnGamma(a.0))
+    }
+
     /// The log of the softmax of each row.
     pub fn log_softmax(&mut self, a: Var) -> Var {
         let mut value = self.nodes[a.0].value.clone();
@@ -457,6 +477,19 @@ impl<F: Real> Tape<F> {
                 let half = F::of(0.5);
                 self.give(*a, g * half / value, pending);
             }
+            Op::Softplus(a) => {
+                // The derivative is the sigmoid of the input.
+                let slope = self.nodes[*a]
+                    .value
+                    .mapv(|x| F::one() / (F::one() + (-x).exp()));
+                self.give(*a, g * &slope, pending);
+            }
+            Op::LnGamma(a) => {
+                let slope = self.nodes[*a]
+                    .value
+                    .mapv(|x| F::of(digamma(Real::to_f64(x))));
+                self.give(*a, g * &slope, pending);
+            }
             Op::LogSoftmax(a) => {
                 let mut out = g;
                 for (mut row, logs) in out.rows_mut().into_iter().zip(value.rows()) {
@@ -634,6 +667,15 @@ mod tests {
             let out = tape.sqrt(v[0]);
             tape.sum(out)
         });
+        check("softplus", vec![inputs(4, 3, 26)], |tape, v| {
+            let out = tape.softplus(v[0]);
+            let squared = tape.square(out);
+            tape.sum(squared)
+        });
+        check("ln gamma", vec![positive(4, 3, 27)], |tape, v| {
+            let out = tape.ln_gamma(v[0]);
+            tape.sum(out)
+        });
         check(
             "log softmax",
             vec![inputs(4, 3, 17), positive(4, 3, 18)],
@@ -777,6 +819,29 @@ mod tests {
         let grads = tape.backward(out);
         assert!(grads.get(used).is_some());
         assert!(grads.get(unused).is_none());
+    }
+
+    #[test]
+    fn softplus_and_ln_gamma_match_known_values() {
+        let mut tape = Tape::<f64>::new();
+        let x = tape.variable(array![[0.0, 1000.0, -1000.0]]);
+        let out = tape.softplus(x);
+        let values = tape.value(out);
+        assert!((values[[0, 0]] - 2f64.ln()).abs() < 1e-12);
+        assert_eq!(values[[0, 1]], 1000.0);
+        assert!(values[[0, 2]].abs() < 1e-12);
+        let total = tape.sum(out);
+        let grads = tape.backward(total);
+        let slope = grads.get(x).unwrap();
+        assert!((slope[[0, 0]] - 0.5).abs() < 1e-12);
+        assert_eq!(slope[[0, 1]], 1.0);
+        assert!(slope[[0, 2]].abs() < 1e-12);
+
+        // Γ(5) = 24.
+        let mut tape = Tape::<f64>::new();
+        let x = tape.constant(array![[5.0]]);
+        let out = tape.ln_gamma(x);
+        assert!((tape.scalar(out) - 24f64.ln()).abs() < 1e-10);
     }
 
     #[test]

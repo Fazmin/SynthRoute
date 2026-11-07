@@ -239,6 +239,38 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
         message(ui, tone, &hint.message);
     }
 
+    if let Some(report) = &scores.sequential {
+        section(ui, "Sequences");
+        muted(
+            ui,
+            "How closely each sequence's summary matches the real ones, from 0% to 100%.",
+        );
+        let percent = |score: Option<f64>| {
+            score.map_or("Nothing to score".to_string(), |value| {
+                format!("{:.0}%", value * 100.0)
+            })
+        };
+        ui.label(format!("Lengths: {}", percent(report.sequence_length)));
+        egui::Grid::new("sequence-scores")
+            .num_columns(5)
+            .striped(true)
+            .spacing([18.0, 4.0])
+            .show(ui, |ui| {
+                for title in ["Column", "Mean", "Median", "Spread", "Row to row"] {
+                    ui.label(RichText::new(title).strong());
+                }
+                ui.end_row();
+                for column in &report.columns {
+                    ui.label(&column.column);
+                    ui.label(percent(column.mean));
+                    ui.label(percent(column.median));
+                    ui.label(percent(column.std));
+                    ui.label(percent(column.inter_row));
+                    ui.end_row();
+                }
+            });
+    }
+
     if !scores.audits.is_empty() {
         section(ui, "Privacy");
         let many = scores.audits.len() > 1;

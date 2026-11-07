@@ -3691,6 +3691,7 @@ dependencies = [
  "serde",
  "serde_json",
  "synthroute-core",
+ "synthroute-stats",
 ]
 
 [[package]]

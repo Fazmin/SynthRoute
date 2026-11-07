@@ -453,6 +453,94 @@ fn milestone_gate_gan_models_train_from_the_app() {
 }
 
 #[test]
+fn milestone_gate_sequences_work_from_start_to_finish() {
+    let folder = clean_folder("sequences");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try sequences");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    settle(&mut harness);
+
+    click_station(&mut harness, "Train");
+    harness.get_by_label("PAR");
+    // Other models would treat these rows as unrelated, so they aren't offered.
+    assert!(harness.query_by_label("CTGAN").is_none());
+    harness
+        .state_mut()
+        .project
+        .as_mut()
+        .unwrap()
+        .train
+        .par
+        .epochs = 3;
+    settle(&mut harness);
+    harness.get_by_label_contains("Details that stay the same");
+    click(&mut harness, "Train model");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    settle(&mut harness);
+    assert_eq!(
+        harness
+            .state()
+            .project
+            .as_ref()
+            .unwrap()
+            .model
+            .as_ref()
+            .unwrap()
+            .handle
+            .name(),
+        "PAR"
+    );
+    snapshot_both_themes(&mut harness, "par_train");
+
+    click(&mut harness, "Next: generate rows");
+    settle(&mut harness);
+    harness.get_by_label_contains("Fix a sequence's details");
+    {
+        let project = harness.state_mut().project.as_mut().unwrap();
+        project.generate.sequences = 25;
+        project.generate.sequence_length = 4;
+        project
+            .generate
+            .conditions
+            .push(synthroute_app::state::ConditionRow {
+                column: "site".to_string(),
+                value: "bakery".to_string(),
+            });
+    }
+    settle(&mut harness);
+    click(&mut harness, "Generate rows");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    let project = harness.state().project.as_ref().unwrap();
+    let rows = project.synthetic.as_ref().unwrap().values().next().unwrap();
+    assert_eq!(rows.nrows(), 100, "25 sequences of 4 rows");
+    let sites = rows.column("site").unwrap().data.as_labels();
+    assert!(sites.iter().all(|site| site.as_deref() == Some("bakery")));
+    assert!(project.scores.as_ref().unwrap().sequential.is_some());
+
+    click(&mut harness, "See the scores");
+    settle(&mut harness);
+    harness.get_by_label("Sequences");
+    harness.get_by_label_contains("Lengths:");
+    snapshot_both_themes(&mut harness, "par_evaluate");
+
+    // The model survives closing and reopening the project.
+    let id = harness.state().project.as_ref().unwrap().id;
+    harness.state_mut().save_project();
+    let mut reopened = harness_for(new_app(&folder));
+    settle(&mut reopened);
+    reopened.state_mut().open_project(id).unwrap();
+    wait_for_work(&mut reopened);
+    notice_is_clear(&reopened);
+    let project = reopened.state().project.as_ref().unwrap();
+    assert_eq!(project.model.as_ref().unwrap().handle.name(), "PAR");
+    assert_eq!(project.train.model, synthroute_app::ModelChoice::Par);
+}
+
+#[test]
 fn a_batch_the_pack_size_cannot_divide_blocks_training_and_says_why() {
     let folder = clean_folder("gan-bad");
     let mut harness = harness_for(new_app(&folder));

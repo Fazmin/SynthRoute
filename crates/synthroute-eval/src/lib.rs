@@ -13,7 +13,7 @@ pub mod quality;
 pub mod sequential;
 
 pub use diagnostic::{DiagnosticReport, diagnostic, diagnostic_single};
-pub use hints::{Hint, HintLevel, diagnostic_hints, quality_hints};
+pub use hints::{Hint, HintLevel, ModelFamily, diagnostic_hints, quality_hints, quality_hints_for};
 pub use plots::{ColumnComparison, PairGrid, column_comparison, pair_grid};
 pub use privacy::{
     AuditOptions, CapMethod, DisclosureBreakdown, HoldoutDistance, PrivacyAudit, Risk,

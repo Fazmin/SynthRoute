@@ -73,6 +73,8 @@ Everything read to define SynthRoute's behavior. Add to this file whenever a new
 - Lin, Khetan, Fanti, Oh. PacGAN, 2018. Packing.
 - Jang, Gu, Poole. Categorical Reparameterization with Gumbel-Softmax, 2017.
 - Ioffe, Szegedy. Batch Normalization, 2015.
+- Cho et al. Learning Phrase Representations using RNN Encoder-Decoder, 2014. The GRU.
+- Ramachandran, Zoph, Le. Searching for Activation Functions, 2017. Swish.
 - He, Zhang, Ren, Sun. Delving Deep into Rectifiers, 2015. Initialization.
 - Saerens, Latinne, Decaestecker. Adjusting the Outputs of a Classifier to New a Priori Probabilities, 2002.
 - Menon, Jayasumana, Rawat, Jain, Veit, Kumar. Long-Tail Learning via Logit Adjustment, 2021.
