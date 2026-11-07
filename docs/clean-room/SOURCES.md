@@ -59,6 +59,10 @@ Everything read to define SynthRoute's behavior. Add to this file whenever a new
 - Pinheiro, Bates. Unconstrained Parametrizations for Variance-Covariance Matrices, 1996.
 - Geweke; Hajivassiliou; Keane. The GHK simulator for multivariate normal probabilities.
 - Wichura. Algorithm AS 241: The Percentage Points of the Normal Distribution, 1988.
+- Behboodian. On the Modes of a Mixture of Two Normal Distributions, 1970. Considered for merging; the direct dip test replaced it.
+- Habbema, Hermans, van den Broek. A Stepwise Discriminant Analysis Program, 1974; Duin. On the Choice of Smoothing Parameters for Parzen Estimators, 1976. Likelihood cross-validation for bandwidths.
+- Silverman. Density Estimation for Statistics and Data Analysis, 1986.
+- Marsaglia, Tsang. A Simple Method for Generating Gamma Variables, 2000.
 
 **Rust ecosystem**
 - burn-autodiff: https://docs.rs/crate/burn-autodiff/latest
