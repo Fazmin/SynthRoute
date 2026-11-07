@@ -737,6 +737,11 @@ impl SequentialSynthesizer {
         self
     }
 
+    /// The seed used for fitting.
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
     pub fn parameters(&self) -> ParConfig {
         self.config.clone()
     }

@@ -30,12 +30,13 @@ The library and CLI contain no C, C++, BLAS, libtorch or Python. `rusqlite`'s bu
 
 ## Commands
 
-Run all four before each milestone commit:
+Run all of these before each milestone commit:
 
 ```
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo test -p synthroute-cli --features sqlite
 scripts/check-purity.sh
 ```
 

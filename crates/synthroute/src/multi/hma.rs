@@ -497,6 +497,16 @@ impl MultiSynthesizer {
         self.config.clone()
     }
 
+    /// The seed used for fitting.
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// Every table's rules.
+    pub fn constraints(&self) -> &BTreeMap<String, Vec<Constraint>> {
+        &self.rules
+    }
+
     /// Replaces one table's rules. Takes effect at the next fit.
     pub fn set_constraints(&mut self, table: &str, rules: Vec<Constraint>) -> Result<()> {
         self.metadata.table(table)?;

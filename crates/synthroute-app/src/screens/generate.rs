@@ -1,9 +1,11 @@
 //! Generate new rows, optionally with some values fixed.
 
+use std::collections::BTreeMap;
+
 use egui::Ui;
 
 use crate::app::SynthRouteApp;
-use crate::state::{ConditionRow, ModelHandle, Screen};
+use crate::state::{ConditionRow, ModelHandle, RebalanceSettings, Screen};
 use crate::widgets::{
     Tone, empty_state, labeled, muted, primary_button, screen_header, section, table_preview,
 };
@@ -40,6 +42,9 @@ fn single_table_settings(ui: &mut Ui, project: &mut crate::state::Project, model
         });
     });
 
+    if settings.rebalance.is_some() {
+        return;
+    }
     fixed_values(
         ui,
         settings,
@@ -47,6 +52,86 @@ fn single_table_settings(ui: &mut Ui, project: &mut crate::state::Project, model
         "Fix some values",
         "Generate only rows with these values. The other columns follow the patterns the model learned.",
     );
+}
+
+/// Sliders for a category column's shares. Starts from the real data's shares.
+fn rebalance_settings(ui: &mut Ui, project: &mut crate::state::Project, categories: &[String]) {
+    let active = project.active_table_name().unwrap_or_default();
+    section(ui, "Change category shares");
+    muted(
+        ui,
+        "Choose how often each category appears. Each category's rows keep the patterns the model learned for it.",
+    );
+    let current = project
+        .generate
+        .rebalance
+        .as_ref()
+        .map(|r| r.column.clone());
+    let mut chosen = current.clone();
+    ui.horizontal(|ui| {
+        let name = ui.label("Column");
+        egui::ComboBox::from_id_salt("rebalance-column")
+            .selected_text(current.as_deref().unwrap_or("Keep the real shares"))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut chosen, None, "Keep the real shares");
+                for column in categories {
+                    ui.selectable_value(&mut chosen, Some(column.clone()), column);
+                }
+            })
+            .response
+            .labelled_by(name.id);
+    });
+    if chosen != current {
+        project.generate.rebalance = chosen.map(|column| RebalanceSettings {
+            shares: project
+                .tables
+                .get(&active)
+                .map(|loaded| real_shares(&loaded.table, &column))
+                .unwrap_or_default(),
+            column,
+        });
+    }
+    if let Some(rebalance) = &mut project.generate.rebalance {
+        let total: f64 = rebalance.shares.values().sum();
+        egui::Grid::new("rebalance-shares")
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                for (category, share) in &mut rebalance.shares {
+                    let name = ui.label(category);
+                    ui.add(
+                        egui::Slider::new(share, 0.0..=1.0)
+                            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+                    )
+                    .labelled_by(name.id);
+                    ui.end_row();
+                }
+            });
+        if (total - 1.0).abs() > 0.005 {
+            muted(
+                ui,
+                &format!(
+                    "These add up to {:.0}%, so they'll be scaled to 100%.",
+                    total * 100.0
+                ),
+            );
+        }
+    }
+}
+
+/// Each category's share of a column, ignoring missing values.
+fn real_shares(table: &synthroute::Table, column: &str) -> BTreeMap<String, f64> {
+    let mut counts: BTreeMap<String, f64> = BTreeMap::new();
+    if let Ok(found) = table.column(column) {
+        for label in found.data.as_labels().into_iter().flatten() {
+            *counts.entry(label).or_default() += 1.0;
+        }
+    }
+    let total: f64 = counts.values().sum();
+    if total > 0.0 {
+        counts.values_mut().for_each(|count| *count /= total);
+    }
+    counts
 }
 
 /// The list of columns held at a value while generating.
@@ -182,7 +267,20 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
                         .collect()
                 })
                 .unwrap_or_default();
+            let categories: Vec<String> = metadata
+                .only_table()
+                .map(|(_, meta)| {
+                    meta.columns
+                        .iter()
+                        .filter(|(name, column)| !meta.is_key(name) && column.sdtype.is_discrete())
+                        .map(|(name, _)| name.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             single_table_settings(ui, project, &modeled);
+            if !categories.is_empty() {
+                rebalance_settings(ui, project, &categories);
+            }
         }
         ModelHandle::Multi(_) => linked_table_settings(ui, project),
         ModelHandle::Sequential(model) => {
@@ -248,6 +346,16 @@ pub fn actions(app: &mut SynthRouteApp, ui: &mut Ui) {
     }
     if !generated {
         return;
+    }
+    let save_database = ui.button("Save as SQLite").clicked();
+    if save_database
+        && let Some(path) = rfd::FileDialog::new()
+            .add_filter("SQLite database", &["sqlite"])
+            .set_file_name("synthetic.sqlite")
+            .save_file()
+        && let Err(error) = app.export_synthetic_database(&path)
+    {
+        app.notify(Tone::Bad, error.to_string());
     }
     match single_table {
         Some(table) => {

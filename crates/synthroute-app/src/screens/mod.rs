@@ -1,5 +1,6 @@
 //! One module per screen. Each draws its part of the route and calls the app's actions.
 
+pub mod arena;
 pub mod data;
 pub mod evaluate;
 pub mod generate;

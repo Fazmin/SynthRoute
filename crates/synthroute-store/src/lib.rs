@@ -6,6 +6,8 @@
 //! This crate compiles the C SQLite library through `rusqlite`, the only C code
 //! allowed in the workspace.
 
+pub mod sqlite_io;
+
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 

@@ -1,10 +1,13 @@
 //! Tabular synthetic data: transforms, constraints, synthesizers and recipes.
 
+pub mod arena;
 pub mod constraints;
 pub mod demo;
 pub mod multi;
 mod persist;
 pub mod processor;
+pub mod rebalance;
+pub mod recipe;
 pub mod rules;
 pub mod sequential;
 pub mod single;

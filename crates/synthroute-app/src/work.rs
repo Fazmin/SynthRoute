@@ -5,6 +5,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use synthroute::arena::ArenaOptions;
+use synthroute::recipe::{
+    RECIPE_FORMAT, Recipe, RecipeGenerate, RecipeInput, RecipeModel, RecipeRebalance, dataset_hash,
+    tool_version,
+};
 use synthroute::split::train_holdout;
 use synthroute::{
     Column, ColumnMeta, Condition, Constraint, Dataset, Job, Metadata, ModelConfig, ModelKind,
@@ -16,11 +21,12 @@ use synthroute_eval::{
     AuditOptions, HintLevel, ModelFamily, column_comparison, diagnostic, diagnostic_hints,
     pair_grid, privacy_audit, quality, quality_hints_for, sequential_report,
 };
+use synthroute_store::sqlite_io::{read_database, read_database_table};
 
-use crate::jobs::LoadedFiles;
+use crate::jobs::{JobOutput, LoadedFiles};
 use crate::state::{
-    ConditionRow, GenerateSettings, LoadedTable, ModelChoice, ModelHandle, Scores, TrainSettings,
-    TrainedModel, profile,
+    ConditionRow, GenerateSettings, LoadedTable, ModelChoice, ModelHandle, Project, Scores,
+    TrainSettings, TrainedModel, profile,
 };
 
 /// A file's name without its extension, as a table name.
@@ -29,6 +35,23 @@ pub fn table_name_for(path: &Path) -> String {
         || "table".to_string(),
         |stem| stem.to_string_lossy().into_owned(),
     )
+}
+
+/// Whether a path looks like a SQLite database, not a CSV file.
+pub fn is_database(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        let extension = extension.to_string_lossy().to_ascii_lowercase();
+        matches!(extension.as_str(), "sqlite" | "sqlite3" | "db")
+    })
+}
+
+/// Reads a table from wherever a project keeps it: a CSV, or a table in a database.
+pub fn read_table(path: &Path, table: &str) -> Result<Table> {
+    if is_database(path) {
+        read_database_table(path, table)
+    } else {
+        Table::read_csv(path)
+    }
 }
 
 /// Reads CSV files, profiles them, and detects their metadata. Existing tables and
@@ -40,18 +63,37 @@ pub fn load_files(
 ) -> Result<LoadedFiles> {
     job.stage("Reading files");
     let mut tables = Vec::with_capacity(paths.len());
+    let mut imported = Vec::new();
+    let mut notes = Vec::new();
     for (index, path) in paths.iter().enumerate() {
         job.check()?;
-        let table = Table::read_csv(path)?;
-        tables.push((
-            table_name_for(path),
-            LoadedTable {
-                path: path.clone(),
-                fingerprint: table.fingerprint(),
-                profile: profile(&table),
-                table,
-            },
-        ));
+        if is_database(path) {
+            let database = read_database(path)?;
+            for (name, table) in &database.data {
+                tables.push((
+                    name.clone(),
+                    LoadedTable {
+                        path: path.clone(),
+                        fingerprint: table.fingerprint(),
+                        profile: profile(table),
+                        table: table.clone(),
+                    },
+                ));
+            }
+            notes.extend(database.notes.iter().cloned());
+            imported.push(database.metadata);
+        } else {
+            let table = Table::read_csv(path)?;
+            tables.push((
+                table_name_for(path),
+                LoadedTable {
+                    path: path.clone(),
+                    fingerprint: table.fingerprint(),
+                    profile: profile(&table),
+                    table,
+                },
+            ));
+        }
         job.progress_of(index + 1, paths.len());
     }
     job.stage("Detecting column types");
@@ -60,6 +102,19 @@ pub fn load_files(
         .map(|(name, loaded)| (name.clone(), loaded.table.clone()))
         .collect();
     let mut metadata = Metadata::detect(&dataset)?;
+    // What a database's schema states beats what detection guessed.
+    for database in imported {
+        for (name, table) in database.tables {
+            metadata.tables.insert(name, table);
+        }
+        metadata.relationships.retain(|link| {
+            !database
+                .relationships
+                .iter()
+                .any(|known| known.child_table_name == link.child_table_name)
+        });
+        metadata.relationships.extend(database.relationships);
+    }
     if let Some(existing) = existing {
         for (name, table) in &existing.tables {
             metadata
@@ -85,6 +140,7 @@ pub fn load_files(
         tables,
         metadata,
         findings,
+        notes,
     })
 }
 
@@ -174,6 +230,7 @@ pub fn train_model(
                 path: model_path.to_path_buf(),
                 train: one(train),
                 holdout: holdout.map(one),
+                holdout_share: settings.holdout_share,
             })
         }
         ModelChoice::Par => {
@@ -194,6 +251,7 @@ pub fn train_model(
                     .into_iter()
                     .collect(),
                 holdout: None,
+                holdout_share: 0.0,
             })
         }
         ModelChoice::MultiTable => {
@@ -213,6 +271,7 @@ pub fn train_model(
                 path: model_path.to_path_buf(),
                 train: data.clone(),
                 holdout: None,
+                holdout_share: 0.0,
             })
         }
     }
@@ -310,6 +369,18 @@ pub fn generate_rows(
                 batch_size: (settings.batch_size > 0).then_some(settings.batch_size),
                 max_tries_per_batch: settings.max_tries.max(1),
             };
+            if let Some(rebalance) = &settings.rebalance {
+                let table = synthesizer.sample_rebalanced(
+                    settings.rows,
+                    &rebalance.column,
+                    &rebalance.shares,
+                    &options,
+                    job,
+                )?;
+                return Ok([(synthesizer.table_name().to_string(), table)]
+                    .into_iter()
+                    .collect());
+            }
             let table = synthesizer.sample_conditions(
                 &[Condition {
                     rows: settings.rows,
@@ -332,6 +403,127 @@ pub fn generate_rows(
                 .collect())
         }
     }
+}
+
+/// The Arena screen's settings, as the library takes them.
+pub fn arena_options(project: &Project, table: &str) -> ArenaOptions {
+    let settings = &project.arena;
+    let mut train = project.train.clone();
+    train.tvae.epochs = settings.epochs;
+    train.ctgan.epochs = settings.epochs;
+    ArenaOptions {
+        models: settings
+            .models
+            .iter()
+            .map(|choice| train.config_for(*choice, table))
+            .collect(),
+        holdout_share: settings.holdout_share,
+        time_budget: (settings.budget_minutes > 0)
+            .then(|| std::time::Duration::from_secs(settings.budget_minutes * 60)),
+        seed: train.seed,
+        rules: project.rules.get(table).cloned().unwrap_or_default(),
+        ..ArenaOptions::default()
+    }
+}
+
+/// Describes the current run as a recipe, with the hash of the rows it made.
+pub fn recipe_for(project: &Project) -> Result<Recipe> {
+    let trained = project.model.as_ref().ok_or(SynthError::NotFitted)?;
+    let synthetic = project
+        .synthetic
+        .as_ref()
+        .ok_or_else(|| SynthError::Sampling("nothing has been generated yet".to_string()))?;
+    let metadata = trained.handle.metadata();
+    let settings = &project.generate;
+    let mut inputs = Vec::new();
+    for name in metadata.tables.keys() {
+        let loaded = project
+            .tables
+            .get(name)
+            .ok_or_else(|| SynthError::UnknownTable(name.clone()))?;
+        inputs.push(RecipeInput {
+            table: name.clone(),
+            path: loaded.path.clone(),
+            fingerprint: loaded.table.conform(metadata.table(name)?)?.fingerprint(),
+        });
+    }
+    let (model, rules, training_seed, generate) = match &trained.handle {
+        ModelHandle::Single(synthesizer) => (
+            RecipeModel::Single {
+                config: synthesizer.parameters(),
+                holdout_share: trained.holdout_share,
+            },
+            [(
+                synthesizer.table_name().to_string(),
+                synthesizer.constraints().to_vec(),
+            )]
+            .into_iter()
+            .filter(|(_, rules)| !rules.is_empty())
+            .collect(),
+            synthesizer.seed(),
+            RecipeGenerate::Rows {
+                rows: settings.rows,
+                conditions: parse_conditions(synthesizer, settings)?,
+                rebalance: settings
+                    .rebalance
+                    .as_ref()
+                    .map(|rebalance| RecipeRebalance {
+                        column: rebalance.column.clone(),
+                        targets: rebalance.shares.clone(),
+                    }),
+                batch_size: (settings.batch_size > 0).then_some(settings.batch_size),
+                max_tries: settings.max_tries.max(1),
+            },
+        ),
+        ModelHandle::Multi(synthesizer) => (
+            RecipeModel::Multi {
+                config: synthesizer.parameters(),
+            },
+            synthesizer.constraints().clone(),
+            synthesizer.seed(),
+            RecipeGenerate::Scale {
+                scale: settings.scale,
+            },
+        ),
+        ModelHandle::Sequential(synthesizer) => (
+            RecipeModel::Sequential {
+                config: synthesizer.parameters(),
+            },
+            BTreeMap::new(),
+            synthesizer.seed(),
+            RecipeGenerate::Sequences {
+                count: (settings.sequences > 0).then_some(settings.sequences),
+                length: (settings.sequence_length > 0).then_some(settings.sequence_length),
+                context: settings
+                    .conditions
+                    .iter()
+                    .filter(|row| !row.column.is_empty())
+                    .map(|row| (row.column.clone(), row.value.clone()))
+                    .collect(),
+            },
+        ),
+    };
+    Ok(Recipe {
+        format: RECIPE_FORMAT,
+        tool_version: tool_version(),
+        inputs,
+        metadata,
+        rules,
+        model,
+        training_seed,
+        generate,
+        generate_seed: settings.seed,
+        output_hash: Some(dataset_hash(synthetic)),
+    })
+}
+
+/// Runs a recipe again, reading its tables wherever they are.
+pub fn rerun_recipe(recipe: &Recipe, job: &Job) -> Result<JobOutput> {
+    let run = recipe.run_with(Path::new("/"), &|path, table| read_table(path, table), job)?;
+    Ok(JobOutput::Reran {
+        hash: run.output_hash,
+        matches: run.matches,
+    })
 }
 
 /// Generates sequences, holding any context values the Generate screen fixes.

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use synthroute::arena::ArenaReport;
 use synthroute::{
     CategoryEncoding, CommonOptions, Constraint, CopulaGanConfig, CtganConfig, Dataset,
     DistributionKind, GaussianCopulaConfig, HmaConfig, Metadata, ModelConfig, MultiSynthesizer,
@@ -30,6 +31,7 @@ pub enum Screen {
     Train,
     Generate,
     Evaluate,
+    Arena,
     History,
     Settings,
 }
@@ -54,6 +56,7 @@ impl Screen {
             Screen::Train => "Train",
             Screen::Generate => "Generate",
             Screen::Evaluate => "Evaluate",
+            Screen::Arena => "Arena",
             Screen::History => "History",
             Screen::Settings => "Settings",
         }
@@ -102,7 +105,7 @@ pub struct SuggestionRow {
 }
 
 /// Which model to train.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ModelChoice {
     GaussianCopula,
     MultiTable,
@@ -138,6 +141,14 @@ impl ModelChoice {
             ModelChoice::Ctgan => "CTGAN",
             ModelChoice::CopulaGan => "CopulaGAN (experimental)",
             ModelChoice::Par => "PAR",
+        }
+    }
+
+    /// The name this model has in arena results.
+    pub fn arena_name(self) -> &'static str {
+        match self {
+            ModelChoice::CopulaGan => "CopulaGAN",
+            other => other.title(),
         }
     }
 
@@ -224,6 +235,35 @@ impl Default for TvaeSettings {
             l2scale: defaults.l2scale,
             loss_factor: defaults.loss_factor,
             enforce_rounding: defaults.common.enforce_rounding,
+        }
+    }
+}
+
+/// What the Arena screen sets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArenaSettings {
+    pub models: BTreeSet<ModelChoice>,
+    /// For the neural models.
+    pub epochs: usize,
+    /// 0 for no limit.
+    pub budget_minutes: u64,
+    pub holdout_share: f64,
+}
+
+impl Default for ArenaSettings {
+    fn default() -> Self {
+        Self {
+            models: [
+                ModelChoice::GaussianCopula,
+                ModelChoice::Tvae,
+                ModelChoice::Ctgan,
+            ]
+            .into_iter()
+            .collect(),
+            epochs: 100,
+            budget_minutes: 0,
+            holdout_share: 0.2,
         }
     }
 }
@@ -489,7 +529,12 @@ impl TrainSettings {
 
     /// The library settings for a single-table model.
     pub fn model_config(&self, table: &str) -> ModelConfig {
-        match self.model {
+        self.config_for(self.model, table)
+    }
+
+    /// The library settings for a given single-table model.
+    pub fn config_for(&self, choice: ModelChoice, table: &str) -> ModelConfig {
+        match choice {
             ModelChoice::Tvae => ModelConfig::Tvae(self.tvae_config(table)),
             ModelChoice::Ctgan => ModelConfig::Ctgan(self.ctgan_config(table)),
             ModelChoice::CopulaGan => ModelConfig::CopulaGan(CopulaGanConfig {
@@ -526,6 +571,14 @@ pub struct ConditionRow {
     pub value: String,
 }
 
+/// A category column and the shares to generate of it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RebalanceSettings {
+    pub column: String,
+    /// Each category's share, from 0 to 1. They're scaled to add up to 1.
+    pub shares: BTreeMap<String, f64>,
+}
+
 /// Everything the Generate screen sets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -537,6 +590,8 @@ pub struct GenerateSettings {
     pub batch_size: usize,
     pub max_tries: usize,
     pub conditions: Vec<ConditionRow>,
+    /// Category shares to generate, which replace `conditions` when set.
+    pub rebalance: Option<RebalanceSettings>,
     /// For sequences: how many. 0 makes as many as the real data.
     pub sequences: usize,
     /// For sequences: a fixed length. 0 lets the model decide.
@@ -552,6 +607,7 @@ impl Default for GenerateSettings {
             batch_size: 0,
             max_tries: 100,
             conditions: Vec::new(),
+            rebalance: None,
             sequences: 0,
             sequence_length: 0,
         }
@@ -591,6 +647,8 @@ pub struct TrainedModel {
     pub path: PathBuf,
     pub train: Dataset,
     pub holdout: Option<Dataset>,
+    /// The share of rows held back when this model trained, for a recipe to repeat.
+    pub holdout_share: f64,
 }
 
 impl TrainedModel {
@@ -639,6 +697,7 @@ pub struct SavedProject {
     pub rules: BTreeMap<String, Vec<Constraint>>,
     pub train: TrainSettings,
     pub generate: GenerateSettings,
+    pub arena: ArenaSettings,
     pub model_path: Option<PathBuf>,
     pub synthetic_paths: BTreeMap<String, PathBuf>,
 }
@@ -658,6 +717,9 @@ pub struct Project {
     /// True when the schema or rules changed after training.
     pub model_is_stale: bool,
     pub generate: GenerateSettings,
+    pub arena: ArenaSettings,
+    /// The last comparison's results.
+    pub arena_report: Option<ArenaReport>,
     pub synthetic: Option<Dataset>,
     pub synthetic_paths: BTreeMap<String, PathBuf>,
     pub scores: Option<Scores>,
@@ -684,6 +746,8 @@ impl Project {
             model: None,
             model_is_stale: false,
             generate: GenerateSettings::default(),
+            arena: ArenaSettings::default(),
+            arena_report: None,
             synthetic: None,
             synthetic_paths: BTreeMap::new(),
             scores: None,
@@ -710,6 +774,7 @@ impl Project {
             rules: self.rules.clone(),
             train: self.train.clone(),
             generate: self.generate.clone(),
+            arena: self.arena.clone(),
             model_path: self.model.as_ref().map(|model| model.path.clone()),
             synthetic_paths: self.synthetic_paths.clone(),
         }
@@ -768,6 +833,16 @@ impl Project {
             .values()
             .any(|meta| meta.sequence_key.is_some());
         ModelChoice::available(self.tables.len(), sequential)
+    }
+
+    /// Uses the arena's epoch count for the neural model just picked from its results.
+    pub fn apply_arena_epochs(&mut self) {
+        let epochs = self.arena.epochs;
+        match self.train.model {
+            ModelChoice::Tvae => self.train.tvae.epochs = epochs,
+            ModelChoice::Ctgan | ModelChoice::CopulaGan => self.train.ctgan.epochs = epochs,
+            _ => {}
+        }
     }
 
     pub fn settle_model_choice(&mut self) {

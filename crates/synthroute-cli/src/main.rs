@@ -6,6 +6,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
+use synthroute::arena::{ArenaOptions, ArenaOutcome, run_arena};
+use synthroute::recipe::{
+    RECIPE_FORMAT, Recipe, RecipeGenerate, RecipeInput, RecipeModel, tool_version,
+};
 use synthroute::{
     ColumnMeta, Condition, Constraint, CopulaGanConfig, CtganConfig, DistributionKind,
     GaussianCopulaConfig, HmaConfig, Job, Metadata, ModelConfig, ModelKind, MultiSynthesizer,
@@ -111,6 +115,102 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         seed: u64,
     },
+    /// Train several models on the same split, and rank them.
+    Arena {
+        /// A CSV.
+        input: PathBuf,
+        #[arg(long, short)]
+        metadata: PathBuf,
+        /// Models to compare: gaussian_copula, tvae, ctgan, copula_gan. All of them if not
+        /// given. Can be repeated.
+        #[arg(long = "model")]
+        models: Vec<String>,
+        /// Epochs for the neural models.
+        #[arg(long)]
+        epochs: Option<usize>,
+        /// Stop after this many seconds, and rank what finished.
+        #[arg(long)]
+        budget_seconds: Option<u64>,
+        /// Share of rows held back for scoring.
+        #[arg(long, default_value_t = 0.2)]
+        holdout: f64,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write a recipe: everything needed to repeat a run.
+    MakeRecipe {
+        /// One CSV per table.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        #[arg(long, short)]
+        metadata: PathBuf,
+        /// Where to write the recipe.
+        #[arg(long, short)]
+        output: PathBuf,
+        /// The model, as for `fit`.
+        #[arg(long, default_value = "gaussian_copula")]
+        model: String,
+        #[arg(long, default_value = "beta")]
+        distribution: String,
+        #[arg(long)]
+        epochs: Option<usize>,
+        /// For par: a column that stays the same through a sequence. Can be repeated.
+        #[arg(long = "context")]
+        context: Vec<String>,
+        /// Rules as JSON, as for `fit`.
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Share of rows held back from training, for a single-table model.
+        #[arg(long, default_value_t = 0.0)]
+        holdout: f64,
+        /// Rows to generate, for a single-table model.
+        #[arg(long)]
+        rows: Option<usize>,
+        /// Multiplies the row count of top-level tables, for linked tables.
+        #[arg(long, default_value_t = 1.0)]
+        scale: f64,
+        /// Sequences to generate, for a sequential model.
+        #[arg(long)]
+        sequences: Option<usize>,
+        /// The seed for training.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// The seed for generating.
+        #[arg(long, default_value_t = 0)]
+        sample_seed: u64,
+    },
+    /// Repeat a recipe, and check whether it made the same rows.
+    Run {
+        recipe: PathBuf,
+        /// Where to write: a CSV for one table, or a folder for several.
+        #[arg(long, short)]
+        output: PathBuf,
+        /// Save this run's hash in the recipe, if it doesn't have one yet.
+        #[arg(long)]
+        record: bool,
+    },
+    /// Read a SQLite database's tables and keys into CSV files and metadata.
+    #[cfg(feature = "sqlite")]
+    ImportSqlite {
+        database: PathBuf,
+        /// A folder for the CSV files and metadata.json.
+        #[arg(long, short)]
+        output: PathBuf,
+    },
+    /// Write CSV tables to a new SQLite database, with their keys.
+    #[cfg(feature = "sqlite")]
+    ExportSqlite {
+        /// A CSV, or a folder of them.
+        input: PathBuf,
+        #[arg(long, short)]
+        metadata: PathBuf,
+        /// The new database. It won't overwrite a file.
+        #[arg(long, short)]
+        output: PathBuf,
+    },
     /// Generate rows from a saved model.
     Sample {
         /// The saved model.
@@ -131,6 +231,9 @@ enum Command {
         /// Fix a column to a value, as column=value. Can be repeated.
         #[arg(long = "condition", short = 'c')]
         conditions: Vec<String>,
+        /// Set a category column's shares, as column=a:0.5,b:0.3,c:0.2.
+        #[arg(long, conflicts_with = "conditions")]
+        rebalance: Option<String>,
         #[arg(long, default_value_t = 0)]
         seed: u64,
         #[arg(long)]
@@ -276,6 +379,70 @@ fn run(command: Command, job: &Job) -> CliResult<()> {
             seed,
             job,
         ),
+        Command::Arena {
+            input,
+            metadata,
+            models,
+            epochs,
+            budget_seconds,
+            holdout,
+            seed,
+            json,
+        } => arena(
+            &input,
+            &metadata,
+            &models,
+            epochs,
+            budget_seconds,
+            holdout,
+            seed,
+            json,
+            job,
+        ),
+        Command::MakeRecipe {
+            inputs,
+            metadata,
+            output,
+            model,
+            distribution,
+            epochs,
+            context,
+            rules,
+            holdout,
+            rows,
+            scale,
+            sequences,
+            seed,
+            sample_seed,
+        } => make_recipe(
+            &inputs,
+            &metadata,
+            &output,
+            &ModelOptions {
+                config: None,
+                model,
+                distribution,
+                epochs,
+                context,
+            },
+            rules.as_deref(),
+            holdout,
+            (rows, scale, sequences),
+            (seed, sample_seed),
+        ),
+        Command::Run {
+            recipe,
+            output,
+            record,
+        } => run_recipe(&recipe, &output, record, job),
+        #[cfg(feature = "sqlite")]
+        Command::ImportSqlite { database, output } => import_sqlite(&database, &output),
+        #[cfg(feature = "sqlite")]
+        Command::ExportSqlite {
+            input,
+            metadata,
+            output,
+        } => export_sqlite(&input, &metadata, &output),
         Command::Sample {
             model,
             rows,
@@ -283,6 +450,7 @@ fn run(command: Command, job: &Job) -> CliResult<()> {
             scale,
             output,
             conditions,
+            rebalance,
             seed,
             batch_size,
             max_tries,
@@ -296,6 +464,7 @@ fn run(command: Command, job: &Job) -> CliResult<()> {
                 })?,
                 &output,
                 &conditions,
+                rebalance.as_deref(),
                 SampleOptions {
                     seed,
                     batch_size,
@@ -637,6 +806,274 @@ fn fit_multi(
     Ok(())
 }
 
+/// Reads `column=a:0.5,b:0.3,c:0.2`.
+fn parse_rebalance(text: &str) -> CliResult<(String, BTreeMap<String, f64>)> {
+    let bad = || {
+        SynthError::Config(format!(
+            "'{text}' should look like column=a:0.5,b:0.3,c:0.2"
+        ))
+    };
+    let (column, shares) = text.split_once('=').ok_or_else(bad)?;
+    let mut targets = BTreeMap::new();
+    for part in shares.split(',') {
+        let (category, share) = part.rsplit_once(':').ok_or_else(bad)?;
+        targets.insert(
+            category.to_string(),
+            share.trim().parse::<f64>().map_err(|_| bad())?,
+        );
+    }
+    Ok((column.to_string(), targets))
+}
+
+fn model_by_name(name: &str, epochs: Option<usize>) -> CliResult<ModelConfig> {
+    ModelOptions {
+        config: None,
+        model: name.to_string(),
+        distribution: "beta".to_string(),
+        epochs: if name == "gaussian_copula" {
+            None
+        } else {
+            epochs
+        },
+        context: Vec::new(),
+    }
+    .config()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arena(
+    input: &Path,
+    metadata_path: &Path,
+    models: &[String],
+    epochs: Option<usize>,
+    budget_seconds: Option<u64>,
+    holdout: f64,
+    seed: u64,
+    json: bool,
+    job: &Job,
+) -> CliResult<()> {
+    let metadata = Metadata::load(metadata_path)?;
+    let table = Table::read_csv(input)?;
+    let names: Vec<String> = if models.is_empty() {
+        ["gaussian_copula", "tvae", "ctgan", "copula_gan"]
+            .map(String::from)
+            .to_vec()
+    } else {
+        models.to_vec()
+    };
+    let options = ArenaOptions {
+        models: names
+            .iter()
+            .map(|name| model_by_name(name, epochs))
+            .collect::<CliResult<_>>()?,
+        holdout_share: holdout,
+        time_budget: budget_seconds.map(std::time::Duration::from_secs),
+        seed,
+        ..ArenaOptions::default()
+    };
+    let report = run_arena(&table, &metadata, &options, job)?;
+    if json {
+        return print_json(&report);
+    }
+    for (position, entry) in report.entries.iter().enumerate() {
+        match &entry.outcome {
+            ArenaOutcome::Scored(scores) => println!(
+                "{}. {}: quality {:.1}%, validity {:.1}%, {:?} privacy risk, {:.1}s",
+                position + 1,
+                entry.name,
+                scores.quality * 100.0,
+                scores.validity * 100.0,
+                scores.risk,
+                scores.fit_seconds + scores.sample_seconds
+            ),
+            ArenaOutcome::Skipped(reason) | ArenaOutcome::Failed(reason) => {
+                println!("-  {}: {reason}", entry.name);
+            }
+        }
+    }
+    println!("{}", report.explanation);
+    Ok(())
+}
+
+/// A path as the recipe should record it: relative to the recipe's folder if it's inside.
+fn recipe_path(input: &Path, recipe: &Path) -> PathBuf {
+    let absolute = input.canonicalize().unwrap_or_else(|_| input.to_path_buf());
+    let folder = recipe
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let base = folder.canonicalize().unwrap_or(folder);
+    absolute
+        .strip_prefix(&base)
+        .map_or_else(|_| absolute.clone(), Path::to_path_buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_recipe(
+    inputs: &[PathBuf],
+    metadata_path: &Path,
+    output: &Path,
+    choice: &ModelOptions,
+    rules_path: Option<&Path>,
+    holdout: f64,
+    (rows, scale, sequences): (Option<usize>, f64, Option<usize>),
+    (seed, sample_seed): (u64, u64),
+) -> CliResult<()> {
+    let metadata = Metadata::load(metadata_path)?;
+    let mut recipe_inputs = Vec::with_capacity(inputs.len());
+    let mut row_count = 0;
+    for input in inputs {
+        let name = table_name(input);
+        let table = Table::read_csv(input)?.conform(metadata.table(&name)?)?;
+        row_count = table.nrows();
+        recipe_inputs.push(RecipeInput {
+            table: name,
+            path: recipe_path(input, output),
+            fingerprint: table.fingerprint(),
+        });
+    }
+    let multi = metadata.tables.len() > 1;
+    let (model, generate) = if multi {
+        (
+            RecipeModel::Multi {
+                config: HmaConfig::default(),
+            },
+            RecipeGenerate::Scale { scale },
+        )
+    } else if choice.model == "par" {
+        let defaults = ParConfig::default();
+        (
+            RecipeModel::Sequential {
+                config: ParConfig {
+                    epochs: choice.epochs.unwrap_or(defaults.epochs),
+                    context_columns: choice.context.clone(),
+                    ..defaults
+                },
+            },
+            RecipeGenerate::Sequences {
+                count: sequences,
+                length: None,
+                context: BTreeMap::new(),
+            },
+        )
+    } else {
+        (
+            RecipeModel::Single {
+                config: choice.config()?,
+                holdout_share: holdout,
+            },
+            RecipeGenerate::Rows {
+                rows: rows.unwrap_or(row_count),
+                conditions: BTreeMap::new(),
+                rebalance: None,
+                batch_size: None,
+                max_tries: SampleOptions::default().max_tries_per_batch,
+            },
+        )
+    };
+    let rules: BTreeMap<String, Vec<Constraint>> = match rules_path {
+        None => BTreeMap::new(),
+        Some(path) if multi => serde_json::from_str(&read_text(path)?)?,
+        Some(path) => {
+            let (name, _) = metadata.only_table()?;
+            [(name.to_string(), serde_json::from_str(&read_text(path)?)?)]
+                .into_iter()
+                .collect()
+        }
+    };
+    Recipe {
+        format: RECIPE_FORMAT,
+        tool_version: tool_version(),
+        inputs: recipe_inputs,
+        metadata,
+        rules,
+        model,
+        training_seed: seed,
+        generate,
+        generate_seed: sample_seed,
+        output_hash: None,
+    }
+    .save(output)?;
+    println!("Wrote a recipe to {}.", output.display());
+    Ok(())
+}
+
+fn run_recipe(path: &Path, output: &Path, record: bool, job: &Job) -> CliResult<()> {
+    let mut recipe = Recipe::load(path)?;
+    let base = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let run = recipe.run(&base, job)?;
+    if run.data.len() == 1 {
+        let (name, table) = run.data.iter().next().expect("one table");
+        table.write_csv(output, Some(recipe.metadata.table(name)?))?;
+    } else {
+        std::fs::create_dir_all(output)
+            .map_err(|error| SynthError::io(output.display().to_string(), error))?;
+        for (name, table) in &run.data {
+            table.write_csv(
+                output.join(format!("{name}.csv")),
+                Some(recipe.metadata.table(name)?),
+            )?;
+        }
+    }
+    println!("Output hash: {}", run.output_hash);
+    match run.matches {
+        Some(true) => println!("This matches the recorded run."),
+        Some(false) => {
+            return Err(SynthError::Sampling(format!(
+                "this run made different rows from the recorded one. Expected {}. Results only repeat on the same build and CPU.",
+                recipe.output_hash.as_deref().unwrap_or_default()
+            )));
+        }
+        None if record => {
+            recipe.output_hash = Some(run.output_hash);
+            recipe.save(path)?;
+            println!("Recorded this hash in {}.", path.display());
+        }
+        None => println!("The recipe has no recorded hash to compare. Use --record to save one."),
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+fn import_sqlite(database: &Path, output: &Path) -> CliResult<()> {
+    let imported = synthroute_store::sqlite_io::read_database(database)?;
+    std::fs::create_dir_all(output)
+        .map_err(|error| SynthError::io(output.display().to_string(), error))?;
+    for (name, table) in &imported.data {
+        table.write_csv(
+            output.join(format!("{name}.csv")),
+            Some(imported.metadata.table(name)?),
+        )?;
+    }
+    imported.metadata.save(output.join("metadata.json"))?;
+    println!(
+        "Read {} tables and {} links into {}.",
+        imported.data.len(),
+        imported.metadata.relationships.len(),
+        output.display()
+    );
+    for note in &imported.notes {
+        println!("Note: {note}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+fn export_sqlite(input: &Path, metadata_path: &Path, output: &Path) -> CliResult<()> {
+    let metadata = Metadata::load(metadata_path)?;
+    let raw = read_dataset(input)?;
+    let mut data = Dataset::new();
+    for (name, table) in &raw {
+        data.insert(name.clone(), table.conform(metadata.table(name)?)?);
+    }
+    synthroute_store::sqlite_io::write_database(output, &data, &metadata)?;
+    println!("Wrote {} tables to {}.", data.len(), output.display());
+    Ok(())
+}
+
 fn sample_sequences(
     model: &Path,
     sequences: Option<usize>,
@@ -673,6 +1110,7 @@ fn sample(
     rows: usize,
     output: &Path,
     conditions: &[String],
+    rebalance: Option<&str>,
     options: SampleOptions,
     job: &Job,
 ) -> CliResult<()> {
@@ -687,7 +1125,13 @@ fn sample(
             synthesizer.parse_condition_value(column, text)?,
         );
     }
-    let table = synthesizer.sample_conditions(&[Condition { rows, values }], &options, job)?;
+    let table = match rebalance {
+        Some(text) => {
+            let (column, targets) = parse_rebalance(text)?;
+            synthesizer.sample_rebalanced(rows, &column, &targets, &options, job)?
+        }
+        None => synthesizer.sample_conditions(&[Condition { rows, values }], &options, job)?,
+    };
     let metadata = synthesizer.metadata();
     let (_, meta) = metadata.only_table()?;
     table.write_csv(output, Some(meta))?;

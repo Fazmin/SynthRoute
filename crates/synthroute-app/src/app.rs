@@ -4,7 +4,10 @@
 use std::path::{Path, PathBuf};
 
 use egui::{CentralPanel, Context, Frame, Margin, Panel, RichText, ThemePreference, Ui};
+use synthroute::arena::run_arena;
+use synthroute::recipe::Recipe;
 use synthroute::{Constraint, Metadata, Result, SynthError, Table, split::train_holdout};
+use synthroute_store::sqlite_io::write_database;
 use synthroute_store::{ProjectRow, RunRow, RunStatus, Store};
 
 use crate::jobs::{JobOutput, RunningJob, describe_seconds, output_summary};
@@ -254,7 +257,7 @@ impl SynthRouteApp {
         let saved: SavedProject = serde_json::from_str(&self.store.project_state(id)?)?;
         let mut project = Project::empty(row.id, row.name);
         for entry in &saved.tables {
-            match Table::read_csv(&entry.path) {
+            match work::read_table(&entry.path, &entry.name) {
                 Ok(table) => {
                     let fingerprint = table.fingerprint();
                     if fingerprint != entry.fingerprint {
@@ -287,6 +290,7 @@ impl SynthRouteApp {
         project.rules = saved.rules;
         project.train = saved.train;
         project.generate = saved.generate;
+        project.arena = saved.arena;
         for (name, loaded) in &project.tables {
             if let Ok(meta) = project.metadata.table(name) {
                 project
@@ -605,8 +609,22 @@ impl SynthRouteApp {
         match outcome {
             Ok(output) => {
                 let summary = output_summary(&output);
-                self.finish_run(run_id, RunStatus::Succeeded, &summary);
+                let made_rows = matches!(
+                    output,
+                    JobOutput::Generated(_) | JobOutput::QuickStart { .. }
+                );
                 self.apply_output(output);
+                let result = if made_rows {
+                    self.current_recipe_json()
+                } else {
+                    "{}".to_string()
+                };
+                if let Some(id) = run_id {
+                    let finished =
+                        self.store
+                            .finish_run(id, RunStatus::Succeeded, &summary, &result);
+                    self.report(finished);
+                }
             }
             Err(SynthError::Cancelled) => {
                 self.finish_run(
@@ -623,6 +641,109 @@ impl SynthRouteApp {
             }
         }
         self.refresh_runs();
+    }
+
+    /// The current run as a recipe, for its history entry. A run that can't be described
+    /// still succeeded, and just can't be repeated.
+    fn current_recipe_json(&self) -> String {
+        self.project
+            .as_ref()
+            .and_then(|project| work::recipe_for(project).ok())
+            .and_then(|recipe| recipe.to_json().ok())
+            .unwrap_or_else(|| "{}".to_string())
+    }
+
+    /// Repeats a run from history, to check that it makes the same rows.
+    pub fn rerun(&mut self, recipe: &str) {
+        let recipe = match Recipe::from_json(recipe) {
+            Ok(recipe) => recipe,
+            Err(error) => {
+                self.notify(Tone::Bad, error.to_string());
+                return;
+            }
+        };
+        let job = RunningJob::spawn(
+            "Running again",
+            "run_again",
+            self.repaint_handle(),
+            move |job| work::rerun_recipe(&recipe, job),
+        );
+        self.begin(job, "{}");
+    }
+
+    /// Why the arena can't run on this project, if so.
+    pub fn arena_blocker(&self) -> Option<String> {
+        let project = self.project.as_ref()?;
+        if !project.has_data() {
+            return Some("Add a table first.".to_string());
+        }
+        if project.tables.len() > 1 {
+            return Some(
+                "The arena compares single-table models, and this project has linked tables."
+                    .to_string(),
+            );
+        }
+        if project
+            .metadata
+            .tables
+            .values()
+            .any(|meta| meta.sequence_key.is_some())
+        {
+            return Some(
+                "The arena compares single-table models, and this table has sequences.".to_string(),
+            );
+        }
+        if let Some(problem) = &project.schema_problem {
+            return Some(format!("Fix the schema first: {problem}"));
+        }
+        if project.arena.models.is_empty() {
+            return Some("Choose at least one model to compare.".to_string());
+        }
+        None
+    }
+
+    /// Compares the chosen models on the project's table.
+    pub fn run_arena(&mut self) {
+        if let Some(blocker) = self.arena_blocker() {
+            self.notify(Tone::Warn, blocker);
+            return;
+        }
+        let Some(project) = &self.project else { return };
+        let Some(name) = project.active_table_name() else {
+            return;
+        };
+        let Some(loaded) = project.tables.get(&name) else {
+            return;
+        };
+        let Ok(meta) = project.metadata.table(&name) else {
+            return;
+        };
+        let table = loaded.table.clone();
+        let metadata = synthroute::Metadata::single(&name, meta.clone());
+        let options = work::arena_options(project, &name);
+        let job = RunningJob::spawn(
+            "Comparing models",
+            "arena",
+            self.repaint_handle(),
+            move |job| {
+                run_arena(&table, &metadata, &options, job)
+                    .map(|report| JobOutput::Arena(Box::new(report)))
+            },
+        );
+        self.begin(job, "{}");
+    }
+
+    /// Writes generated rows to a new SQLite database, with their keys.
+    pub fn export_synthetic_database(&self, path: &Path) -> Result<()> {
+        let Some(project) = &self.project else {
+            return Ok(());
+        };
+        let (Some(data), Some(model)) = (&project.synthetic, &project.model) else {
+            return Err(SynthError::Sampling(
+                "nothing has been generated yet".to_string(),
+            ));
+        };
+        write_database(path, data, &model.handle.metadata())
     }
 
     fn finish_run(&mut self, run_id: Option<i64>, status: RunStatus, summary: &str) {
@@ -642,6 +763,7 @@ impl SynthRouteApp {
             JobOutput::Loaded(files) => {
                 project.metadata = files.metadata;
                 project.findings.extend(files.findings);
+                let notes = files.notes;
                 if let Some((name, meta)) = self.pending_table_meta.take() {
                     project
                         .train
@@ -659,6 +781,9 @@ impl SynthRouteApp {
                 project.check_schema();
                 project.mark_changed();
                 self.notice = None;
+                if !notes.is_empty() {
+                    self.notify(Tone::Note, notes.join(" "));
+                }
             }
             JobOutput::RulesFound { table, found } => {
                 let count = found.len();
@@ -697,6 +822,25 @@ impl SynthRouteApp {
             JobOutput::Scored(scores) => {
                 project.scores = Some(*scores);
                 self.notice = None;
+            }
+            JobOutput::Arena(report) => {
+                project.arena_report = Some(*report);
+                self.notice = None;
+            }
+            JobOutput::Reran { matches, .. } => {
+                let (tone, text) = match matches {
+                    Some(true) => (Tone::Good, "Ran again, and made exactly the same rows."),
+                    Some(false) => (
+                        Tone::Warn,
+                        "Ran again, and made different rows. Results only repeat on the same build and CPU.",
+                    ),
+                    None => (
+                        Tone::Note,
+                        "Ran again. This run has no recorded rows to compare.",
+                    ),
+                };
+                self.notify(tone, text);
+                return;
             }
             JobOutput::QuickStart {
                 metadata,
@@ -913,6 +1057,7 @@ impl SynthRouteApp {
                                 Screen::Train => screens::train::actions(self, ui),
                                 Screen::Generate => screens::generate::actions(self, ui),
                                 Screen::Evaluate => screens::evaluate::actions(self, ui),
+                                Screen::Arena => screens::arena::actions(self, ui),
                                 _ => {}
                             });
                         });
@@ -931,6 +1076,7 @@ impl SynthRouteApp {
                             Screen::Train => screens::train::show(self, ui),
                             Screen::Generate => screens::generate::show(self, ui),
                             Screen::Evaluate => screens::evaluate::show(self, ui),
+                            Screen::Arena => screens::arena::show(self, ui),
                             Screen::History => screens::history::show(self, ui),
                             Screen::Settings => screens::settings::show(self, ui),
                         }
@@ -985,6 +1131,7 @@ impl SynthRouteApp {
             Screen::Data | Screen::Schema | Screen::Rules | Screen::Train => project.has_data(),
             Screen::Generate => project.model.is_some(),
             Screen::Evaluate => project.scores.is_some(),
+            Screen::Arena => project.has_data(),
             Screen::Home | Screen::History | Screen::Settings => false,
         }
     }
@@ -1159,9 +1306,15 @@ impl SynthRouteApp {
         ui.spacing_mut().item_spacing.y = spacing;
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            let links = [Screen::Settings, Screen::History, Screen::Home];
+            let links = [
+                Screen::Settings,
+                Screen::History,
+                Screen::Arena,
+                Screen::Home,
+            ];
             for screen in links {
-                let enabled = screen != Screen::History || self.project.is_some();
+                let needs_project = matches!(screen, Screen::History | Screen::Arena);
+                let enabled = !needs_project || self.project.is_some();
                 let selected = self.screen == screen;
                 let text = RichText::new(screen.title()).color(if selected {
                     palette.ink
@@ -1198,11 +1351,17 @@ fn restore_model(project: &mut Project, path: &Path) {
             let (train, holdout) = split_for(project, &handle);
             // A model is current only if it trained on exactly these rows.
             project.model_is_stale = !work::model_matches_data(&handle, &train);
+            let holdout_share = if holdout.is_some() {
+                project.train.holdout_share
+            } else {
+                0.0
+            };
             project.model = Some(TrainedModel {
                 handle,
                 path: path.to_path_buf(),
                 train,
                 holdout,
+                holdout_share,
             });
         }
         Err(error) => project.open_notes.push(format!(

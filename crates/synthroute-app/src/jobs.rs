@@ -6,6 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, TryRecvError, unbounded};
+use synthroute::arena::ArenaReport;
 use synthroute::{Dataset, Metadata, Result, RuleSuggestion, SynthError};
 use synthroute_core::pii_radar::PiiFinding;
 use synthroute_core::{Job, JobEvent};
@@ -17,6 +18,8 @@ pub struct LoadedFiles {
     pub tables: Vec<(String, LoadedTable)>,
     pub metadata: Metadata,
     pub findings: BTreeMap<String, Vec<PiiFinding>>,
+    /// What a database's schema couldn't carry over, for the user to read.
+    pub notes: Vec<String>,
 }
 
 /// What finished work hands back.
@@ -29,6 +32,13 @@ pub enum JobOutput {
     Trained(TrainedModel),
     Generated(Dataset),
     Scored(Box<Scores>),
+    /// A comparison of models.
+    Arena(Box<ArenaReport>),
+    /// A recipe run again: whether its rows matched the recorded ones.
+    Reran {
+        hash: String,
+        matches: Option<bool>,
+    },
     /// The whole route at once.
     QuickStart {
         metadata: Metadata,
@@ -175,6 +185,15 @@ pub fn output_summary(output: &JobOutput) -> String {
             format!("Generated {rows} rows")
         }
         JobOutput::Scored(scores) => format!("Quality {:.1}%", scores.quality.overall * 100.0),
+        JobOutput::Arena(report) => match report.recommended() {
+            Some(entry) => format!("Compared models: {} ranked first", entry.name),
+            None => "Compared models: none finished".to_string(),
+        },
+        JobOutput::Reran { matches, .. } => match matches {
+            Some(true) => "Ran again: the same rows".to_string(),
+            Some(false) => "Ran again: different rows".to_string(),
+            None => "Ran again".to_string(),
+        },
         JobOutput::QuickStart { scores, .. } => {
             format!(
                 "Quick start: quality {:.1}%",

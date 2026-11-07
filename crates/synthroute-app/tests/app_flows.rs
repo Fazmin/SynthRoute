@@ -541,6 +541,250 @@ fn milestone_gate_sequences_work_from_start_to_finish() {
 }
 
 #[test]
+fn milestone_gate_the_arena_compares_models_and_its_pick_can_be_used() {
+    let folder = clean_folder("arena");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try it with sample data");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    click(&mut harness, "Arena");
+    settle(&mut harness);
+    harness.state_mut().project.as_mut().unwrap().arena.epochs = 2;
+    settle(&mut harness);
+    snapshot_both_themes(&mut harness, "arena_before");
+
+    click(&mut harness, "Compare models");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    settle(&mut harness);
+    let report = harness
+        .state()
+        .project
+        .as_ref()
+        .unwrap()
+        .arena_report
+        .clone()
+        .unwrap();
+    assert_eq!(report.entries.len(), 3);
+    harness.get_by_label_contains("ranks first");
+    let winner = report.recommended().unwrap().name.clone();
+
+    // Measured times change on every run, so the image holds fixed ones.
+    {
+        let shown = harness
+            .state_mut()
+            .project
+            .as_mut()
+            .unwrap()
+            .arena_report
+            .as_mut()
+            .unwrap();
+        for entry in &mut shown.entries {
+            if let synthroute::arena::ArenaOutcome::Scored(scores) = &mut entry.outcome {
+                scores.fit_seconds = 1.0;
+                scores.sample_seconds = 0.5;
+                scores.overall = 0.9;
+            }
+        }
+        shown.explanation = format!("{winner} ranks first, in 1.5 seconds.");
+    }
+    settle(&mut harness);
+    snapshot_both_themes(&mut harness, "arena_results");
+
+    click(&mut harness, &format!("Use {winner}"));
+    settle(&mut harness);
+    assert_eq!(harness.state().screen, Screen::Train);
+    let project = harness.state().project.as_ref().unwrap();
+    assert_eq!(project.train.model.arena_name(), winner);
+}
+
+#[test]
+fn the_arena_says_when_it_can_t_run_on_this_data() {
+    let folder = clean_folder("arena-blocked");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try linked tables");
+    wait_for_work(&mut harness);
+    click(&mut harness, "Arena");
+    settle(&mut harness);
+    harness.get_by_label_contains("single-table models");
+    assert!(harness.state().arena_blocker().is_some());
+}
+
+#[test]
+fn rebalancing_changes_the_generated_shares() {
+    let folder = clean_folder("rebalance");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try it with sample data");
+    wait_for_work(&mut harness);
+    click_station(&mut harness, "Train");
+    click(&mut harness, "Train model");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    click(&mut harness, "Next: generate rows");
+    settle(&mut harness);
+    harness.get_by_label("Change category shares");
+    {
+        let project = harness.state_mut().project.as_mut().unwrap();
+        project.generate.rows = 400;
+        project.generate.rebalance = Some(synthroute_app::state::RebalanceSettings {
+            column: "plan".to_string(),
+            shares: [("member".to_string(), 0.75), ("casual".to_string(), 0.25)]
+                .into_iter()
+                .collect(),
+        });
+    }
+    settle(&mut harness);
+    snapshot_both_themes(&mut harness, "rebalance");
+    click(&mut harness, "Generate rows");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    let project = harness.state().project.as_ref().unwrap();
+    let rows = project.synthetic.as_ref().unwrap().values().next().unwrap();
+    let labels = rows.column("plan").unwrap().data.as_labels();
+    let members = labels
+        .iter()
+        .filter(|l| l.as_deref() == Some("member"))
+        .count();
+    assert_eq!(rows.nrows(), 400);
+    assert_eq!(members, 300);
+}
+
+#[test]
+fn milestone_gate_a_run_from_history_repeats_to_the_same_rows() {
+    let folder = clean_folder("rerun");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try it with sample data");
+    wait_for_work(&mut harness);
+    click_station(&mut harness, "Train");
+    click(&mut harness, "Train model");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    click(&mut harness, "Next: generate rows");
+    settle(&mut harness);
+    click(&mut harness, "Generate rows");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+
+    click(&mut harness, "History");
+    settle(&mut harness);
+    // Start times change on every run, so the image holds fixed ones.
+    for run in &mut harness.state_mut().runs {
+        run.started_at = 1_750_000_000;
+    }
+    settle(&mut harness);
+    snapshot_both_themes(&mut harness, "history_recipes");
+    let recipe = harness
+        .state()
+        .runs
+        .iter()
+        .find(|run| run.kind == "generate")
+        .unwrap()
+        .result_json
+        .clone();
+    let parsed = synthroute::recipe::Recipe::from_json(&recipe).unwrap();
+    assert!(parsed.output_hash.is_some());
+    harness.state_mut().rerun(&recipe);
+    wait_for_work(&mut harness);
+    settle(&mut harness);
+    let notice = harness
+        .state()
+        .notice
+        .clone()
+        .expect("the result is reported");
+    assert!(
+        notice.text.contains("exactly the same rows"),
+        "{}",
+        notice.text
+    );
+    assert!(
+        harness
+            .state()
+            .runs
+            .iter()
+            .any(|run| run.summary == "Ran again: the same rows")
+    );
+}
+
+#[test]
+fn milestone_gate_a_sqlite_database_loads_with_its_keys_and_exports_with_them() {
+    let folder = clean_folder("sqlite");
+    let source = folder.join("shop.sqlite");
+    let (data, metadata) = synthroute::demo::station_rentals(60, 3);
+    synthroute_store::sqlite_io::write_database(&source, &data, &metadata).unwrap();
+
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    harness.state_mut().add_files(vec![source.clone()]);
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    settle(&mut harness);
+    let project = harness.state().project.as_ref().unwrap();
+    assert_eq!(project.tables.len(), 2);
+    assert_eq!(project.metadata.relationships, metadata.relationships);
+    assert_eq!(
+        project.metadata.table("stations").unwrap().primary_key,
+        metadata.table("stations").unwrap().primary_key
+    );
+    let id = project.id;
+
+    click_station(&mut harness, "Train");
+    click(&mut harness, "Train model");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    click(&mut harness, "Next: generate rows");
+    settle(&mut harness);
+    click(&mut harness, "Generate rows");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+
+    let target = folder.join("synthetic.sqlite");
+    harness.state().export_synthetic_database(&target).unwrap();
+    let written = synthroute_store::sqlite_io::read_database(&target).unwrap();
+    assert_eq!(written.metadata.relationships, metadata.relationships);
+    let project = harness.state().project.as_ref().unwrap();
+    for (name, table) in project.synthetic.as_ref().unwrap() {
+        assert_eq!(written.data[name].nrows(), table.nrows());
+    }
+
+    // A run from a database repeats too, and a saved project finds its tables again.
+    let recipe = harness
+        .state()
+        .runs
+        .iter()
+        .find(|run| run.kind == "generate")
+        .unwrap()
+        .result_json
+        .clone();
+    harness.state_mut().rerun(&recipe);
+    wait_for_work(&mut harness);
+    let notice = harness
+        .state()
+        .notice
+        .clone()
+        .expect("the result is reported");
+    assert!(
+        notice.text.contains("exactly the same rows"),
+        "{}",
+        notice.text
+    );
+
+    harness.state_mut().save_project();
+    let mut reopened = harness_for(new_app(&folder));
+    settle(&mut reopened);
+    reopened.state_mut().open_project(id).unwrap();
+    wait_for_work(&mut reopened);
+    notice_is_clear(&reopened);
+    let project = reopened.state().project.as_ref().unwrap();
+    assert_eq!(project.tables.len(), 2);
+    assert!(project.open_notes.is_empty(), "{:?}", project.open_notes);
+    assert!(project.model.is_some());
+}
+
+#[test]
 fn a_batch_the_pack_size_cannot_divide_blocks_training_and_says_why() {
     let folder = clean_folder("gan-bad");
     let mut harness = harness_for(new_app(&folder));

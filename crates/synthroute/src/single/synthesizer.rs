@@ -187,6 +187,11 @@ impl Synthesizer {
         self.custom.insert(name.into(), rule);
     }
 
+    /// The seed used for fitting.
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
     /// A copy of the settings.
     pub fn parameters(&self) -> ModelConfig {
         self.config.clone()

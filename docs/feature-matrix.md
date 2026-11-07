@@ -20,6 +20,10 @@ Every library capability, where it appears in the app, and the test that covers 
 | Sampling | Generate | `milestone_gate_the_whole_route_works_in_both_themes` |
 | Conditional sampling | Generate | Pending at milestone 11 |
 | Quality, diagnostic, Privacy Audit | Evaluate | `milestone_gate_the_whole_route_works_in_both_themes` |
+| Model Arena | Arena | `milestone_gate_the_arena_compares_models_and_its_pick_can_be_used` |
+| Rebalance | Generate | `rebalancing_changes_the_generated_shares` |
+| Recipes and lineage, rerun | History | `milestone_gate_a_run_from_history_repeats_to_the_same_rows` |
+| SQLite import and export | Data, Generate | `milestone_gate_a_sqlite_database_loads_with_its_keys_and_exports_with_them` |
 | Run history | History | `history_records_each_step` |
 | Themes | Settings | `the_theme_choice_is_remembered` |
 

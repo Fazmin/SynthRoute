@@ -152,6 +152,155 @@ fn sequences_train_sample_and_score_from_the_command_line() {
 }
 
 #[test]
+fn the_arena_ranks_models_from_the_command_line() {
+    let folder = TempFolder::new("arena");
+    let data = folder.path("bookings.csv");
+    write_bookings(Path::new(&data), 300);
+    let metadata = folder.path("metadata.json");
+    run_ok(&["--quiet", "detect", &data, "--output", &metadata]);
+    let printed = run_ok(&[
+        "--quiet",
+        "arena",
+        &data,
+        "--metadata",
+        &metadata,
+        "--model",
+        "gaussian_copula",
+        "--model",
+        "tvae",
+        "--epochs",
+        "2",
+    ]);
+    assert!(printed.contains("ranks first"), "{printed}");
+    assert!(printed.contains("1. "), "{printed}");
+    assert!(printed.contains("TVAE"), "{printed}");
+}
+
+#[test]
+fn a_recipe_repeats_from_the_command_line_and_changed_data_stops_it() {
+    let folder = TempFolder::new("recipe");
+    let data = folder.path("bookings.csv");
+    write_bookings(Path::new(&data), 200);
+    let metadata = folder.path("metadata.json");
+    run_ok(&["--quiet", "detect", &data, "--output", &metadata]);
+    let recipe = folder.path("recipe.json");
+    run_ok(&[
+        "--quiet",
+        "make-recipe",
+        &data,
+        "--metadata",
+        &metadata,
+        "--output",
+        &recipe,
+        "--rows",
+        "50",
+        "--seed",
+        "3",
+        "--sample-seed",
+        "4",
+    ]);
+    let first = folder.path("first.csv");
+    let printed = run_ok(&["--quiet", "run", &recipe, "--output", &first, "--record"]);
+    assert!(printed.contains("Recorded this hash"), "{printed}");
+    let second = folder.path("second.csv");
+    let printed = run_ok(&["--quiet", "run", &recipe, "--output", &second]);
+    assert!(printed.contains("matches the recorded run"), "{printed}");
+    assert_eq!(
+        std::fs::read_to_string(&first).unwrap(),
+        std::fs::read_to_string(&second).unwrap()
+    );
+
+    write_bookings(Path::new(&data), 201);
+    let failure = run(&["--quiet", "run", &recipe, "--output", &second]);
+    assert!(!failure.status.success());
+    let message = String::from_utf8_lossy(&failure.stderr);
+    assert!(message.contains("has changed"), "{message}");
+}
+
+#[test]
+fn rebalancing_works_from_the_command_line() {
+    let folder = TempFolder::new("rebalance");
+    let data = folder.path("rooms.csv");
+    let mut text = String::from("room,rate\n");
+    for row in 0..300 {
+        let room = ["single", "double", "suite"][row % 3];
+        text.push_str(&format!("{room},{}\n", 50 + row % 7));
+    }
+    std::fs::write(&data, text).unwrap();
+    let metadata = folder.path("metadata.json");
+    run_ok(&["--quiet", "detect", &data, "--output", &metadata]);
+    let model = folder.path("model.srm");
+    run_ok(&[
+        "--quiet",
+        "fit",
+        &data,
+        "--metadata",
+        &metadata,
+        "--output",
+        &model,
+    ]);
+    let out = folder.path("out.csv");
+    run_ok(&[
+        "--quiet",
+        "sample",
+        &model,
+        "--rows",
+        "100",
+        "--output",
+        &out,
+        "--rebalance",
+        "room=single:0.5,suite:0.5",
+    ]);
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(
+        written.lines().filter(|l| l.starts_with("single,")).count(),
+        50
+    );
+    assert_eq!(
+        written.lines().filter(|l| l.starts_with("suite,")).count(),
+        50
+    );
+    assert_eq!(
+        written.lines().filter(|l| l.starts_with("double,")).count(),
+        0
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_round_trips_from_the_command_line() {
+    let folder = TempFolder::new("sqlite");
+    let (data, metadata) = synthroute::demo::station_rentals(30, 2);
+    let tables = folder.path("tables");
+    std::fs::create_dir_all(&tables).unwrap();
+    for (name, table) in &data {
+        table
+            .write_csv(
+                format!("{tables}/{name}.csv"),
+                Some(metadata.table(name).unwrap()),
+            )
+            .unwrap();
+    }
+    let meta_path = folder.path("metadata.json");
+    metadata.save(&meta_path).unwrap();
+    let database = folder.path("out.sqlite");
+    run_ok(&[
+        "--quiet",
+        "export-sqlite",
+        &tables,
+        "--metadata",
+        &meta_path,
+        "--output",
+        &database,
+    ]);
+    let back = folder.path("back");
+    let printed = run_ok(&["--quiet", "import-sqlite", &database, "--output", &back]);
+    assert!(printed.contains("1 links"), "{printed}");
+    let read = synthroute::Metadata::load(format!("{back}/metadata.json")).unwrap();
+    assert_eq!(read.relationships, metadata.relationships);
+}
+
+#[test]
 fn model_options_that_cannot_apply_get_a_clear_error() {
     let folder = TempFolder::new("bad-model");
     let data = folder.path("bookings.csv");

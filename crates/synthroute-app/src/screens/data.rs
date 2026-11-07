@@ -12,7 +12,10 @@ use crate::work;
 
 fn pick_csv_files() -> Vec<std::path::PathBuf> {
     rfd::FileDialog::new()
-        .add_filter("CSV files", &["csv"])
+        .add_filter(
+            "CSV files and SQLite databases",
+            &["csv", "sqlite", "sqlite3", "db"],
+        )
         .pick_files()
         .unwrap_or_default()
 }
@@ -32,10 +35,10 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
         empty_state(
             ui,
             "No tables yet",
-            "Add a CSV file to start, or use the fictional sample data.",
+            "Add a CSV file or a SQLite database to start, or use the fictional sample data.",
         );
         ui.horizontal(|ui| {
-            if primary_button(ui, "Add CSV files", !busy).clicked() {
+            if primary_button(ui, "Add files", !busy).clicked() {
                 app.add_files(pick_csv_files());
             }
             if ui
@@ -60,7 +63,7 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
             }
         }
         add_more = ui
-            .add_enabled(!busy, egui::Button::new("Add CSV files"))
+            .add_enabled(!busy, egui::Button::new("Add files"))
             .clicked();
     });
     let Some(loaded) = project.tables.get(&active) else {
