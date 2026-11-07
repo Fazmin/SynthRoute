@@ -277,6 +277,9 @@ impl Table {
 
     /// Appends the rows of `other`, which must have the same columns and types.
     pub fn append(&mut self, other: &Table) -> Result<()> {
+        if other.columns.is_empty() {
+            return Ok(());
+        }
         if self.columns.is_empty() {
             *self = other.clone();
             return Ok(());
@@ -723,6 +726,9 @@ mod tests {
         assert!(a.append(&c).is_err());
         let mut empty = Table::default();
         empty.append(&b).unwrap();
+        assert_eq!(empty.nrows(), 1);
+        // Appending a table with no columns at all changes nothing.
+        empty.append(&Table::default()).unwrap();
         assert_eq!(empty.nrows(), 1);
     }
 

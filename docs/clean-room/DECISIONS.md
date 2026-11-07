@@ -18,11 +18,13 @@ Each entry is a choice the public sources leave open, with its independent basis
 |---|---|---|---|
 | D-010 | Quantile computation | Per-column lookup table built at fit time with a capped bisection; clamp CDF values away from 0 and 1 | Avoids hangs and is fast for large samples |
 | D-011 | Cluster normalizer algorithm details | 1-D variational Gaussian mixture with Dirichlet weights and a Normal-Gamma prior; documented limits of 10 components and 0.005 weight. Start from wide, soft shares at quantiles, then merge neighbors of similar width (ratio up to 2) that show no dip between their means | Bishop PRML section 10.2, RDT docs. Measured: the variational fit alone split one normal into 10 components, and even with soft starts left 3 near-duplicates. Behboodian 1970's sufficient rule was too strict here, so it tests for the dip directly |
+| D-018 | Clipping of mode-specific positions | Clip to `[-1, 1]`, the generator's tanh range | The paper leaves it implicit: its tanh output can't go further |
+| D-019 | Order of category intervals in the copula | Order by the mean of the column each category explains best, when that explains at least 1% of its variance. Otherwise by frequency. Ordinal columns keep their declared order | Measured: frequency order lost the planted link between a category and a number, because correlation only expresses monotonic links. Our own design |
 | D-016 | KDE bandwidth | Leave-one-out likelihood over multiples of Silverman's rule of thumb | Measured: the rule alone gave KS 0.08 on two-peaked data. Cross-validation is standard (Habbema et al. 1974, Duin 1976) |
 | D-017 | Normal CDF | Power series near the center, Laplace's continued fraction in the tails | Exact methods tested against published values to high precision. A rational approximation I first tried was off in the 10th significant digit |
 | D-012 | Copula correlation repair | Clamp eigenvalues to a small positive floor and renormalize to unit diagonal | Standard PSD repair |
 | D-013 | Missing values in the copula | Model an indicator column for any column with missing values | Thesis section 4.3.1: missingness can carry information |
-| D-014 | Categorical encoding in the copula | Sort categories by descending frequency, breaking ties by value. Assign each a sub-interval of [0, 1] and draw uniformly inside it | Thesis section 4.3.2 uses this interval idea; the docs name a uniform encoder. Explicit tie-breaking keeps runs deterministic |
+| D-014 | Categorical encoding in the copula | Assign each category a sub-interval of [0, 1] sized by its share and draw uniformly inside it. Positions run by descending frequency, breaking ties by value (see D-019 for interval order) | Thesis section 4.3.2 uses this interval idea; the docs name a uniform encoder. Explicit tie-breaking keeps runs deterministic |
 | D-015 | Conditioning on a category | Sequential truncated draws with importance weights (GHK), with reject sampling as fallback | The thesis's formula applies to exact values; a category is an interval |
 
 ## Evaluation
@@ -56,11 +58,20 @@ Each entry is a choice the public sources leave open, with its independent basis
 | D-036 | TVAE batch size | **Open, milestone 7.** Docs don't state a default; start at 500 to match CTGAN and test it | Experiment |
 | D-037 | PAR sizes, optimizer, context | **Open, milestone 9.** Adam; feed context at every step; small grid on hidden size and learning rate | Kingma and Ba, experiment |
 
+## Keys
+
+| ID | Gap | Decision | Basis |
+|---|---|---|---|
+| D-041 | How key values are generated when no format is declared | Infer one from the data: counters start above the highest real value, so they can't repeat one. Same-length values get a positional regex if it has 10 times the room needed | Own design. Inferred regexes can match a real value by chance, since real values aren't stored to check against |
+
 ## Constraints
 
 | ID | Gap | Decision | Basis |
 |---|---|---|---|
 | D-040 | How each constraint is enforced | A closed-form transform where one exists, reject sampling otherwise. Always verify with `is_valid` after reversal | Own design from each rule's definition |
+| D-042 | Conditions on a column a rule rewrote | Check after sampling. A number within 1% of the column's range qualifies and is then set to the exact value | The model can't fix a column it doesn't have |
+| D-043 | Rules sharing a column | Rejected with a clear error | Each transform assumes it owns its columns |
+| D-044 | Missing values in a rule's columns | They pass the check. A rule can't judge a value that isn't there | Docs don't say. Own choice |
 
 ## Determinism
 

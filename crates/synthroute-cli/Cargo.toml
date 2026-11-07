@@ -22,6 +22,7 @@ synthroute-core.workspace = true
 synthroute-eval.workspace = true
 synthroute-store = { workspace = true, optional = true }
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [lints]

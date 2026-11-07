@@ -1,5 +1,7 @@
 //! Generators for key columns: from a regular expression, from a format inferred
-//! from the data, or sequential. Keys never reuse real values on purpose.
+//! from the data, or sequential. Counters start above the real values, so they can't
+//! repeat one. A regular expression can match a real value by chance, more often
+//! when it has little room, since no real values are stored to check against.
 
 use regex_syntax::hir::{Class, Hir, HirKind};
 use serde::{Deserialize, Serialize};
@@ -233,10 +235,14 @@ impl Scrambler {
 pub enum IdGenerator {
     /// Matches of a regular expression, in jumbled order.
     Regex(String),
-    /// Whole numbers counting up from `start`.
-    Integers { start: i64 },
-    /// `prefix` then a counter padded to `width` digits.
-    Prefixed { prefix: String, width: usize },
+    /// Whole numbers counting up from `first`.
+    Integers { first: i64 },
+    /// `prefix` then a counter from `first`, padded to `width` digits.
+    Prefixed {
+        prefix: String,
+        first: u64,
+        width: usize,
+    },
 }
 
 impl IdGenerator {
@@ -269,11 +275,20 @@ impl IdGenerator {
         seed: u64,
     ) -> Result<Vec<String>> {
         match self {
-            IdGenerator::Integers { start: first } => Ok((0..count as u64)
-                .map(|i| (first + (start + i) as i64).to_string())
+            IdGenerator::Integers { first } => Ok((0..count as u64)
+                .map(|i| (i128::from(*first) + i128::from(start) + i128::from(i)).to_string())
                 .collect()),
-            IdGenerator::Prefixed { prefix, width } => Ok((0..count as u64)
-                .map(|i| format!("{prefix}{:0width$}", start + i + 1))
+            IdGenerator::Prefixed {
+                prefix,
+                first,
+                width,
+            } => Ok((0..count as u64)
+                .map(|i| {
+                    format!(
+                        "{prefix}{:0width$}",
+                        u128::from(*first) + u128::from(start) + u128::from(i)
+                    )
+                })
                 .collect()),
             IdGenerator::Regex(pattern) => {
                 let regex = CompiledRegex::new(pattern)?;
@@ -311,13 +326,21 @@ const INFERRED_CAPACITY_FACTOR: u128 = 10;
 fn infer_generator(values: &[&str]) -> IdGenerator {
     let fallback = IdGenerator::Prefixed {
         prefix: "id_".to_string(),
+        first: 1,
         width: 6,
     };
     let Some(first) = values.first() else {
         return fallback;
     };
     if values.iter().all(|v| is_plain_integer(v)) {
-        return IdGenerator::Integers { start: 1 };
+        let highest = values
+            .iter()
+            .filter_map(|v| v.parse::<i64>().ok())
+            .max()
+            .unwrap_or(0);
+        return IdGenerator::Integers {
+            first: highest.saturating_add(1),
+        };
     }
     if let Some(pattern) = same_length_pattern(values) {
         return IdGenerator::Regex(pattern);
@@ -337,9 +360,20 @@ fn infer_generator(values: &[&str]) -> IdGenerator {
                 .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
         });
     if shares_prefix {
+        let highest = values
+            .iter()
+            .filter_map(|value| value[prefix.len()..].parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        // Same-length numbers are zero-padded, like R00042, so padding is kept.
+        let first_length = first.len() - prefix.len();
+        let same_length = values
+            .iter()
+            .all(|value| value.len() - prefix.len() == first_length);
         return IdGenerator::Prefixed {
             prefix: prefix.to_string(),
-            width: 1,
+            first: highest.saturating_add(1),
+            width: if same_length { first_length } else { 1 },
         };
     }
     fallback
@@ -522,9 +556,10 @@ mod tests {
     #[test]
     fn plain_integers_stay_plain_integers() {
         let generator = IdGenerator::fit(None, &strings(&["7", "19", "305"])).unwrap();
-        assert_eq!(generator, IdGenerator::Integers { start: 1 });
-        assert_eq!(generate(&generator, 3), vec!["1", "2", "3"]);
-        assert_eq!(generator.generate(5, 1, true, 1).unwrap(), vec!["6"]);
+        // Counting starts above the highest real value, so none can repeat.
+        assert_eq!(generator, IdGenerator::Integers { first: 306 });
+        assert_eq!(generate(&generator, 3), vec!["306", "307", "308"]);
+        assert_eq!(generator.generate(5, 1, true, 1).unwrap(), vec!["311"]);
     }
 
     #[test]
@@ -557,10 +592,27 @@ mod tests {
             generator,
             IdGenerator::Prefixed {
                 prefix: "ORD-".to_string(),
+                first: 301,
                 width: 1
             }
         );
-        assert_eq!(generate(&generator, 2), vec!["ORD-1", "ORD-2"]);
+        assert_eq!(generate(&generator, 2), vec!["ORD-301", "ORD-302"]);
+    }
+
+    #[test]
+    fn zero_padded_counters_keep_their_width() {
+        // Too little room for a positional format, since the second character never varies.
+        let values: Vec<String> = (0..5000).map(|i| format!("R{i:05}")).collect();
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        let generator = IdGenerator::fit(None, &strings(&refs)).unwrap();
+        assert_eq!(generate(&generator, 1), vec!["R05000"]);
+    }
+
+    #[test]
+    fn counters_near_the_integer_limit_do_not_overflow() {
+        let top = i64::MAX.to_string();
+        let generator = IdGenerator::fit(None, &strings(&[&top])).unwrap();
+        assert_eq!(generate(&generator, 2).len(), 2);
     }
 
     #[test]

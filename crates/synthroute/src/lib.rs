@@ -1,3 +1,25 @@
 //! Tabular synthetic data: transforms, constraints, synthesizers and recipes.
 
+pub mod constraints;
+mod persist;
+pub mod processor;
+pub mod rules;
+pub mod single;
 pub mod transforms;
+
+pub use constraints::{CompareOp, Constraint, CustomConstraint};
+pub use rules::{RuleFinderOptions, RuleSuggestion, find_rules};
+pub use single::{
+    CategoryEncoding, CommonOptions, Condition, GaussianCopulaConfig, LearnedDistribution,
+    ModelConfig, SampleOptions, Synthesizer,
+};
+pub use synthroute_core::{
+    Column, ColumnData, ColumnMeta, Dataset, Job, Metadata, Result, Sdtype, SynthError, Table,
+    TableMeta, Value,
+};
+pub use synthroute_stats::DistributionKind;
+
+/// Job events, for code that listens to progress.
+pub mod job_event {
+    pub use synthroute_core::JobEvent;
+}

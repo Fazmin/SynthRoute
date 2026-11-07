@@ -1,0 +1,406 @@
+//! Runs the real binary through a full workflow: this milestone's first end-to-end run.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn binary() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_synthroute"))
+}
+
+fn run(args: &[&str]) -> Output {
+    binary()
+        .args(args)
+        .output()
+        .expect("the binary should start")
+}
+
+fn run_ok(args: &[&str]) -> String {
+    let output = run(args);
+    assert!(
+        output.status.success(),
+        "{args:?} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// A folder removed when the test ends.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("synthroute-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).display().to_string()
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A small dataset with a clear rule (`checkout` after `checkin`) and an email column.
+fn write_bookings(path: &Path, rows: usize) {
+    let mut text = String::from("booking_id,guest_email,room,nights,rate,checkin,checkout\n");
+    for i in 0..rows {
+        let room = ["basic", "deluxe", "suite"][i % 3];
+        let nights = 1 + (i * 7) % 9;
+        let rate = 80.0 + (i % 3) as f64 * 60.0 + ((i * 13) % 20) as f64;
+        let day = 1 + (i * 3) % 20;
+        text.push_str(&format!(
+            "B{i:05},guest{i}@real.example,{room},{nights},{rate:.2},2024-03-{day:02},2024-03-{:02}\n",
+            day + nights
+        ));
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn milestone_gate_the_full_workflow_runs_from_csv_to_report() {
+    let folder = TempFolder::new("workflow");
+    let data = folder.path("bookings.csv");
+    let metadata = folder.path("metadata.json");
+    let model = folder.path("model.srm");
+    let synthetic = folder.path("synthetic.csv");
+    write_bookings(Path::new(&data), 800);
+
+    let detected = run_ok(&["detect", &data, "--output", &metadata]);
+    assert!(detected.contains("1 table(s)"), "{detected}");
+
+    let validated = run_ok(&["validate", "--metadata", &metadata, &data]);
+    assert!(validated.contains("matches"), "{validated}");
+
+    // PII Radar sees the email column, which detection treated as nearly unique text.
+    let scan = run_ok(&["scan-pii", &data]);
+    assert!(
+        scan.contains("bookings.guest_email: likely email"),
+        "{scan}"
+    );
+    assert!(
+        !scan.contains("real.example"),
+        "the report repeated real data: {scan}"
+    );
+
+    // Rule Finder sees the ordering of the two dates.
+    let rules = folder.path("rules.json");
+    let found = run_ok(&[
+        "find-rules",
+        &data,
+        "--metadata",
+        &metadata,
+        "--output",
+        &rules,
+    ]);
+    assert!(
+        found.contains("checkin") && found.contains("checkout"),
+        "{found}"
+    );
+
+    let fitted = run_ok(&[
+        "--quiet",
+        "fit",
+        &data,
+        "--metadata",
+        &metadata,
+        "--output",
+        &model,
+        "--rules",
+        &rules,
+        "--seed",
+        "5",
+    ]);
+    assert!(fitted.contains("Trained on 800 rows"), "{fitted}");
+    assert!(fitted.contains("aren't encrypted"), "{fitted}");
+
+    let sampled = run_ok(&[
+        "--quiet", "sample", &model, "--rows", "500", "--output", &synthetic, "--seed", "6",
+    ]);
+    assert!(sampled.contains("Wrote 500 rows"), "{sampled}");
+
+    let text = std::fs::read_to_string(&synthetic).unwrap();
+    assert_eq!(text.lines().count(), 501);
+    assert!(
+        text.starts_with("booking_id,guest_email,room,nights,rate,checkin,checkout"),
+        "{text}"
+    );
+
+    let evaluation = run_ok(&[
+        "evaluate",
+        "--real",
+        &data,
+        "--synthetic",
+        &synthetic,
+        "--metadata",
+        &metadata,
+    ]);
+    assert!(evaluation.contains("Quality:"), "{evaluation}");
+    assert!(evaluation.contains("Validity:"), "{evaluation}");
+    let json = run_ok(&[
+        "evaluate",
+        "--real",
+        &data,
+        "--synthetic",
+        &synthetic,
+        "--metadata",
+        &metadata,
+        "--json",
+    ]);
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(
+        report["quality"]["overall"].as_f64().unwrap() > 0.5,
+        "{report}"
+    );
+
+    let audit = run_ok(&[
+        "audit",
+        "--train",
+        &data,
+        "--synthetic",
+        &synthetic,
+        "--metadata",
+        &metadata,
+    ]);
+    assert!(audit.contains("Risk:"), "{audit}");
+    assert!(audit.contains("not a privacy guarantee"), "{audit}");
+}
+
+#[test]
+fn detection_reports_personal_data_and_can_mark_it() {
+    let folder = TempFolder::new("detect-pii");
+    let data = folder.path("bookings.csv");
+    let metadata = folder.path("m.json");
+    write_bookings(Path::new(&data), 200);
+
+    let plain = run_ok(&["detect", &data, "--output", &metadata]);
+    assert!(plain.contains("guest_email: looks like email"), "{plain}");
+    assert!(plain.contains("Not changed"), "{plain}");
+    assert!(!plain.contains("real.example"), "{plain}");
+    assert!(
+        !std::fs::read_to_string(&metadata)
+            .unwrap()
+            .contains("\"email\"")
+    );
+
+    let applied = run_ok(&["detect", &data, "--output", &metadata, "--apply-pii"]);
+    assert!(applied.contains("Marked as personal data"), "{applied}");
+    let text = std::fs::read_to_string(&metadata).unwrap();
+    assert!(text.contains("\"email\""), "{text}");
+
+    let model = folder.path("m.srm");
+    let output = folder.path("o.csv");
+    run_ok(&[
+        "--quiet",
+        "fit",
+        &data,
+        "--metadata",
+        &metadata,
+        "--output",
+        &model,
+    ]);
+    run_ok(&[
+        "--quiet", "sample", &model, "--rows", "20", "--output", &output,
+    ]);
+    let synthetic = std::fs::read_to_string(&output).unwrap();
+    assert!(synthetic.contains('@'), "{synthetic}");
+    assert!(!synthetic.contains("real.example"), "{synthetic}");
+}
+
+#[test]
+fn the_same_seed_gives_the_same_file() {
+    let folder = TempFolder::new("seed");
+    let data = folder.path("t.csv");
+    let metadata = folder.path("m.json");
+    write_bookings(Path::new(&data), 200);
+    run_ok(&["detect", &data, "--output", &metadata]);
+    let run_once = |name: &str, seed: &str| {
+        let model = folder.path(&format!("{name}.srm"));
+        let output = folder.path(&format!("{name}.csv"));
+        run_ok(&[
+            "--quiet",
+            "fit",
+            &data,
+            "--metadata",
+            &metadata,
+            "--output",
+            &model,
+            "--seed",
+            "1",
+        ]);
+        run_ok(&[
+            "--quiet", "sample", &model, "--rows", "100", "--output", &output, "--seed", seed,
+        ]);
+        std::fs::read(&output).unwrap()
+    };
+    let first = run_once("a", "3");
+    assert_eq!(first, run_once("b", "3"));
+    assert_ne!(first, run_once("c", "4"));
+}
+
+#[test]
+fn conditions_fix_column_values() {
+    let folder = TempFolder::new("conditions");
+    let data = folder.path("t.csv");
+    let metadata = folder.path("m.json");
+    let model = folder.path("m.srm");
+    let output = folder.path("o.csv");
+    write_bookings(Path::new(&data), 300);
+    run_ok(&["detect", &data, "--output", &metadata]);
+    run_ok(&[
+        "--quiet",
+        "fit",
+        &data,
+        "--metadata",
+        &metadata,
+        "--output",
+        &model,
+    ]);
+    run_ok(&[
+        "--quiet",
+        "sample",
+        &model,
+        "--rows",
+        "50",
+        "--output",
+        &output,
+        "-c",
+        "room=suite",
+    ]);
+    let text = std::fs::read_to_string(&output).unwrap();
+    assert!(
+        text.lines().skip(1).all(|line| line.contains(",suite,")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_model_config_file_selects_settings() {
+    let folder = TempFolder::new("config");
+    let data = folder.path("t.csv");
+    let metadata = folder.path("m.json");
+    let model = folder.path("m.srm");
+    let config = folder.path("c.json");
+    write_bookings(Path::new(&data), 100);
+    run_ok(&["detect", &data, "--output", &metadata]);
+    std::fs::write(
+        &config,
+        r#"{"gaussian_copula":{"default_distribution":"norm"}}"#,
+    )
+    .unwrap();
+    run_ok(&[
+        "--quiet",
+        "fit",
+        &data,
+        "--metadata",
+        &metadata,
+        "--output",
+        &model,
+        "--config",
+        &config,
+    ]);
+}
+
+#[test]
+fn errors_are_plain_and_exit_non_zero() {
+    let folder = TempFolder::new("errors");
+    let data = folder.path("t.csv");
+    let metadata = folder.path("m.json");
+    let model = folder.path("m.srm");
+    let output = folder.path("o.csv");
+    write_bookings(Path::new(&data), 50);
+    run_ok(&["detect", &data, "--output", &metadata]);
+
+    let failure = run(&[
+        "fit",
+        "missing.csv",
+        "--metadata",
+        &metadata,
+        "--output",
+        &model,
+    ]);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("missing.csv"));
+
+    let failure = run(&[
+        "fit",
+        &data,
+        "--metadata",
+        &metadata,
+        "--output",
+        &model,
+        "--distribution",
+        "nope",
+    ]);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("unknown distribution 'nope'"));
+
+    run_ok(&[
+        "--quiet",
+        "fit",
+        &data,
+        "--metadata",
+        &metadata,
+        "--output",
+        &model,
+    ]);
+    let failure = run(&[
+        "sample",
+        &model,
+        "--rows",
+        "1",
+        "--output",
+        &output,
+        "-c",
+        "no-equals-sign",
+    ]);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("column=value"));
+
+    std::fs::write(&model, b"junk").unwrap();
+    let failure = run(&["sample", &model, "--rows", "1", "--output", &output]);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("isn't a SynthRoute model"));
+}
+
+#[test]
+fn folders_of_csvs_evaluate_as_multi_table_data() {
+    let folder = TempFolder::new("multi");
+    let real = folder.path("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(
+        format!("{real}/parents.csv"),
+        "parent_id,size\np1,1\np2,2\np3,3\n",
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{real}/children.csv"),
+        "child_id,parent_id,value\nc1,p1,5\nc2,p2,6\nc3,p2,7\n",
+    )
+    .unwrap();
+    let metadata = folder.path("m.json");
+    run_ok(&[
+        "detect",
+        &format!("{real}/parents.csv"),
+        &format!("{real}/children.csv"),
+        "--output",
+        &metadata,
+    ]);
+    let evaluation = run_ok(&[
+        "evaluate",
+        "--real",
+        &real,
+        "--synthetic",
+        &real,
+        "--metadata",
+        &metadata,
+    ]);
+    assert!(evaluation.contains("Cardinality"), "{evaluation}");
+    assert!(evaluation.contains("Quality: 100.0%"), "{evaluation}");
+}
