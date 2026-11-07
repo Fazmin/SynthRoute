@@ -25,8 +25,174 @@ pub enum Fixed {
 pub enum MarginalSpec {
     /// Fit this shape to the column.
     Fit(DistributionKind),
-    /// Use this marginal as it is.
-    Known(Marginal),
+    /// A category whose values fall in intervals of [0, 1], sized by these shares.
+    /// Its marginal is uniform, and only the interval a value falls in carries meaning.
+    Intervals(Vec<f64>),
+}
+
+/// How many terms of the Hermite expansion are kept when solving for a correlation.
+const HERMITE_TERMS: usize = 24;
+/// Bisection steps when solving for a correlation, which is far past f64 use here.
+const BISECTIONS: usize = 40;
+/// A correlation solved from categories stops short of certainty, which would leave
+/// no variance.
+const MAX_LATENT_CORRELATION: f64 = 0.999;
+/// How many standard errors from zero a correlation must be before it's scaled up to
+/// the normal variables behind it. Scaling up noise from rare categories invents links
+/// (decision D-024).
+const NOISE_GATE: f64 = 3.0;
+
+/// How many times each row's categories are redrawn given the rest of the row. A
+/// category linked to another category needs a few passes to settle.
+const IMPUTE_PASSES: usize = 5;
+
+/// What a column keeps of the normal variable behind it.
+#[derive(Debug, Clone, PartialEq)]
+struct LatentShape {
+    /// The share of the normal's variance the column keeps. 1 for a number.
+    reliability: f64,
+    /// The column's expansion in normalized Hermite polynomials, starting at degree 1.
+    /// A number has only the first term.
+    terms: Vec<f64>,
+}
+
+impl LatentShape {
+    fn exact() -> Self {
+        let mut terms = vec![0.0; HERMITE_TERMS];
+        terms[0] = 1.0;
+        Self {
+            reliability: 1.0,
+            terms,
+        }
+    }
+}
+
+/// A category seen as a normal variable cut at fixed points.
+#[derive(Debug, Clone, PartialEq)]
+struct Intervals {
+    /// Each interval's upper end, in [0, 1].
+    upper: Vec<f64>,
+    /// The normal's mean inside each interval: the best score for a category, since a
+    /// random draw inside its interval only adds noise.
+    means: Vec<f64>,
+    shape: LatentShape,
+}
+
+impl Intervals {
+    fn new(shares: &[f64]) -> Self {
+        let mut upper = Vec::with_capacity(shares.len());
+        let mut cuts = Vec::with_capacity(shares.len() + 1);
+        let mut total = 0.0;
+        cuts.push(f64::NEG_INFINITY);
+        for share in shares {
+            total += share;
+            upper.push(total.min(1.0));
+            cuts.push(if total >= 1.0 {
+                f64::INFINITY
+            } else {
+                norm_ppf(total)
+            });
+        }
+        if let (Some(last), Some(cut)) = (upper.last_mut(), cuts.last_mut()) {
+            *last = 1.0;
+            *cut = f64::INFINITY;
+        }
+        // The expansion's terms come from the Hermite polynomials at each cut, weighted
+        // by the normal's density there. Infinite cuts contribute nothing.
+        let mut at_cuts: Vec<(f64, f64, f64)> = cuts
+            .iter()
+            .map(|cut| {
+                let density = if cut.is_finite() { norm_pdf(*cut) } else { 0.0 };
+                (*cut, density, 1.0)
+            })
+            .collect();
+        let means: Vec<f64> = shares
+            .iter()
+            .zip(at_cuts.windows(2))
+            .map(|(share, ends)| {
+                if *share > 0.0 {
+                    (ends[0].1 - ends[1].1) / share
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let reliability = shares
+            .iter()
+            .zip(&means)
+            .map(|(share, mean)| share * mean * mean)
+            .sum::<f64>()
+            .clamp(0.0, 1.0);
+        let mut previous = vec![0.0; at_cuts.len()];
+        let mut terms = Vec::with_capacity(HERMITE_TERMS);
+        for degree in 1..=HERMITE_TERMS {
+            let root = (degree as f64).sqrt();
+            let term = means
+                .iter()
+                .zip(at_cuts.windows(2))
+                .map(|(mean, ends)| mean * (ends[0].1 * ends[0].2 - ends[1].1 * ends[1].2) / root)
+                .sum();
+            terms.push(term);
+            // Steps each polynomial to the next degree.
+            for (cut, last) in at_cuts.iter_mut().zip(&mut previous) {
+                if cut.0.is_finite() {
+                    let next = (cut.0 * cut.2 - ((degree - 1) as f64).sqrt() * *last) / root;
+                    *last = cut.2;
+                    cut.2 = next;
+                }
+            }
+        }
+        Self {
+            upper,
+            means,
+            shape: LatentShape { reliability, terms },
+        }
+    }
+
+    /// The score for a value in [0, 1]: the mean of the interval it falls in.
+    fn score(&self, value: f64) -> f64 {
+        let position = self.upper.partition_point(|upper| *upper <= value);
+        self.means[position.min(self.means.len().saturating_sub(1))]
+    }
+}
+
+/// Solves for the correlation of the normal variables behind two columns, given the
+/// correlation seen between their scores.
+///
+/// Under a correlation ρ, two functions of correlated normals have a covariance of
+/// Σ ρᵏ aₖ bₖ, by Mehler's formula, and it grows with ρ when both functions rise with
+/// their variable, as interval means do. With a number on one side, only the first
+/// term is left, which is the polyserial correlation of Olsson et al. (1982). With
+/// categories on both, it's the series behind Pearson's (1900) tetrachoric correlation.
+///
+/// A link that can't be told apart from noise is kept as it was seen, since scaling it
+/// up would turn chance overlap between rare categories into a strong link (D-024).
+fn latent_correlation(observed: f64, a: &LatentShape, b: &LatentShape, rows: usize) -> f64 {
+    let scale = a.reliability * b.reliability;
+    if scale <= 0.0 || rows == 0 {
+        return 0.0;
+    }
+    if observed.abs() < NOISE_GATE / (rows as f64).sqrt() {
+        return observed;
+    }
+    let target = observed * scale.sqrt();
+    let covariance = |rho: f64| {
+        a.terms
+            .iter()
+            .zip(&b.terms)
+            .rev()
+            .fold(0.0, |total, (x, y)| (total + x * y) * rho)
+    };
+    let (mut low, mut high) = (-MAX_LATENT_CORRELATION, MAX_LATENT_CORRELATION);
+    for _ in 0..BISECTIONS {
+        let middle = 0.5 * (low + high);
+        if covariance(middle) < target {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    0.5 * (low + high)
 }
 
 /// A fitted copula.
@@ -45,8 +211,9 @@ impl Copula {
         Self::fit_specs(columns, &specs, job)
     }
 
-    /// Like [`Copula::fit`], but a column can use a marginal that's already known,
-    /// such as the uniform shape of an encoded category.
+    /// Like [`Copula::fit`], but a column can be a category cut into intervals. Its
+    /// correlations are solved for the normal variable behind it, so a category keeps
+    /// the strength of its links (decision D-024).
     pub fn fit_specs(columns: &[Vec<f64>], specs: &[MarginalSpec], job: &Job) -> Result<Copula> {
         if columns.len() != specs.len() {
             return Err(SynthError::Config(format!(
@@ -57,25 +224,50 @@ impl Copula {
         }
         job.check()?;
         job.stage("Learning column distributions");
-        let fitted: Vec<(Marginal, Vec<f64>)> = columns
+        let fitted: Vec<(Marginal, Vec<f64>, LatentShape)> = columns
             .par_iter()
             .zip(specs.par_iter())
-            .map(|(column, spec)| {
-                let marginal = match spec {
-                    MarginalSpec::Fit(kind) => Marginal::fit(*kind, column),
-                    MarginalSpec::Known(marginal) => marginal.clone(),
-                };
-                let scores = column
-                    .iter()
-                    .map(|value| marginal.to_normal(*value))
-                    .collect();
-                (marginal, scores)
+            .map(|(column, spec)| match spec {
+                MarginalSpec::Fit(kind) => {
+                    let marginal = Marginal::fit(*kind, column);
+                    let scores = column
+                        .iter()
+                        .map(|value| marginal.to_normal(*value))
+                        .collect();
+                    (marginal, scores, LatentShape::exact())
+                }
+                MarginalSpec::Intervals(shares) => {
+                    let intervals = Intervals::new(shares);
+                    let scores = column.iter().map(|value| intervals.score(*value)).collect();
+                    let marginal = Marginal::Uniform {
+                        low: 0.0,
+                        high: 1.0,
+                    };
+                    (marginal, scores, intervals.shape)
+                }
             })
             .collect();
         job.check()?;
         job.stage("Learning correlations");
-        let (marginals, scores): (Vec<Marginal>, Vec<Vec<f64>>) = fitted.into_iter().unzip();
-        let raw = correlation_matrix(&scores);
+        let mut marginals = Vec::with_capacity(fitted.len());
+        let mut scores = Vec::with_capacity(fitted.len());
+        let mut shapes = Vec::with_capacity(fitted.len());
+        for (marginal, column_scores, shape) in fitted {
+            marginals.push(marginal);
+            scores.push(column_scores);
+            shapes.push(shape);
+        }
+        let mut raw = correlation_matrix(&scores);
+        let rows = columns.first().map_or(0, Vec::len);
+        for i in 0..raw.size() {
+            for j in 0..i {
+                if shapes[i].reliability < 1.0 || shapes[j].reliability < 1.0 {
+                    let latent = latent_correlation(raw.get(i, j), &shapes[i], &shapes[j], rows);
+                    raw.set(i, j, latent);
+                    raw.set(j, i, latent);
+                }
+            }
+        }
         Self::from_parts(marginals, &raw)
     }
 
@@ -106,6 +298,117 @@ impl Copula {
 
     pub fn correlation(&self) -> &Square {
         &self.correlation
+    }
+
+    /// Each row's normal scores, column by column. A category says only which interval
+    /// its score lies in, so `upper_ends` gives, for such a column, its intervals' upper
+    /// ends in [0, 1], and its score is drawn inside the interval given the rest of the
+    /// row under the fitted correlation. Drawn without looking at the row, the score
+    /// would weaken every link the category has. This is data augmentation for a
+    /// truncated normal (Albert and Chib 1993; Hoff 2007).
+    pub fn scores_within_intervals(
+        &self,
+        values: &[Vec<f64>],
+        upper_ends: &[Option<&[f64]>],
+        seed: u64,
+    ) -> Result<Vec<Vec<f64>>> {
+        let d = self.marginals.len();
+        if values.len() != d || upper_ends.len() != d {
+            return Err(SynthError::Numeric(format!(
+                "{} marginals but {} columns and {} interval lists",
+                d,
+                values.len(),
+                upper_ends.len()
+            )));
+        }
+        let precision = self.precision();
+        // Each category: its column, its upper ends, and its cut points as normal scores.
+        let categories: Vec<(usize, &[f64], Vec<f64>)> = upper_ends
+            .iter()
+            .enumerate()
+            .filter_map(|(column, upper)| {
+                upper.map(|upper| {
+                    let cuts = upper
+                        .iter()
+                        .map(|end| {
+                            if *end >= 1.0 {
+                                f64::INFINITY
+                            } else {
+                                norm_ppf(*end)
+                            }
+                        })
+                        .collect();
+                    (column, upper, cuts)
+                })
+            })
+            .collect();
+        let rows = values.first().map_or(0, Vec::len);
+        let chunks: Vec<Vec<Vec<f64>>> = chunk_ranges(rows)
+            .par_iter()
+            .enumerate()
+            .map(|(chunk, &(start, end))| {
+                let mut rng = SynthRng::keyed_path(seed, "copula-scores", &[chunk as u64]);
+                let mut columns = vec![Vec::with_capacity(end - start); d];
+                let mut row_values = vec![0.0; d];
+                let mut row_scores = vec![0.0; d];
+                for row in start..end {
+                    for (value, column) in row_values.iter_mut().zip(values) {
+                        *value = column[row];
+                    }
+                    for ((score, marginal), value) in
+                        row_scores.iter_mut().zip(&self.marginals).zip(&row_values)
+                    {
+                        *score = marginal.to_normal(*value);
+                    }
+                    for _ in 0..IMPUTE_PASSES {
+                        for (column, upper, cuts) in &categories {
+                            let position = upper
+                                .partition_point(|end| *end <= row_values[*column])
+                                .min(cuts.len().saturating_sub(1));
+                            let low = if position == 0 {
+                                f64::NEG_INFINITY
+                            } else {
+                                cuts[position - 1]
+                            };
+                            let variance = 1.0 / precision.get(*column, *column);
+                            let others: f64 = (0..d)
+                                .filter(|other| other != column)
+                                .map(|other| precision.get(*column, other) * row_scores[other])
+                                .sum();
+                            row_scores[*column] = truncated_normal(
+                                -variance * others,
+                                variance.sqrt(),
+                                low,
+                                cuts[position],
+                                &mut rng,
+                            );
+                        }
+                    }
+                    for (column, score) in columns.iter_mut().zip(&row_scores) {
+                        column.push(*score);
+                    }
+                }
+                columns
+            })
+            .collect();
+        Ok(join_chunks(chunks, d))
+    }
+
+    /// The inverse of the correlation matrix.
+    fn precision(&self) -> Square {
+        let d = self.marginals.len();
+        let mut precision = Square::zeros(d);
+        for column in 0..d {
+            let mut unit = vec![0.0; d];
+            unit[column] = 1.0;
+            let solved = self
+                .cholesky
+                .solve_lower_transpose(&self.cholesky.solve_lower(&unit));
+            for (row, value) in solved.into_iter().enumerate() {
+                precision.set(row, column, value);
+            }
+        }
+        precision
     }
 
     /// Draws rows, returned column by column. Fixed chunks of work get their own
@@ -204,6 +507,19 @@ impl Copula {
             })
             .collect())
     }
+}
+
+/// Draws from a normal limited to `low..high`, by inverting its distribution function.
+/// Far out in a tail, where that range has no probability left in f64, it returns the
+/// end nearest the mean.
+fn truncated_normal(mean: f64, sd: f64, low: f64, high: f64, rng: &mut SynthRng) -> f64 {
+    let lower = norm_cdf((low - mean) / sd);
+    let upper = norm_cdf((high - mean) / sd);
+    if upper - lower < 1e-12 {
+        return mean.clamp(low, high);
+    }
+    let u = (lower + rng.uniform_open() * (upper - lower)).clamp(1e-300, 1.0 - 1e-16);
+    (mean + sd * norm_ppf(u)).clamp(low, high)
 }
 
 /// Rows per unit of parallel work. Fixed, so random streams don't depend on threads.
@@ -757,6 +1073,293 @@ mod tests {
         let copula =
             Copula::from_parts(vec![unit.clone(), unit.clone(), unit], &impossible).unwrap();
         assert_eq!(copula.sample(10, 1, &Job::silent()).unwrap()[0].len(), 10);
+    }
+
+    /// A normal variable cut at `shares`, as an interval value in [0, 1].
+    fn cut(latent: &[f64]) -> Vec<f64> {
+        latent.iter().map(|z| norm_cdf(*z)).collect()
+    }
+
+    fn latent_of(columns: &[Vec<f64>], specs: &[MarginalSpec]) -> f64 {
+        Copula::fit_specs(columns, specs, &Job::silent())
+            .unwrap()
+            .correlation()
+            .get(0, 1)
+    }
+
+    #[test]
+    fn interval_shapes_match_known_values() {
+        // One interval says nothing.
+        close(Intervals::new(&[1.0]).shape.reliability, 0.0, 1e-12);
+        // An even split: the biserial factor, 2/π.
+        let even = Intervals::new(&[0.5, 0.5]);
+        close(even.shape.reliability, 2.0 / std::f64::consts::PI, 1e-9);
+        close(even.means[1], (2.0 / std::f64::consts::PI).sqrt(), 1e-9);
+        // Many small intervals keep nearly all the variance.
+        assert!(Intervals::new(&vec![0.01; 100]).shape.reliability > 0.97);
+        // A category's lowest level is a share with a mean below zero.
+        let uneven = Intervals::new(&[0.2, 0.3, 0.5]);
+        assert!(uneven.score(0.1) < uneven.score(0.3));
+        assert!(uneven.score(0.3) < uneven.score(0.9));
+        close(uneven.score(1.0), uneven.means[2], 0.0);
+    }
+
+    #[test]
+    fn the_expansion_accounts_for_a_category_s_variance() {
+        for shares in [vec![0.5, 0.5], vec![0.3, 0.45, 0.25], vec![0.9, 0.1]] {
+            let intervals = Intervals::new(&shares);
+            let shape = &intervals.shape;
+            // The first term is the reliability itself.
+            close(shape.terms[0], shape.reliability, 1e-9);
+            // Together the terms hold the whole variance, apart from a slow tail.
+            let held: f64 = shape.terms.iter().map(|term| term * term).sum();
+            assert!(
+                held <= shape.reliability + 1e-9 && held > 0.85 * shape.reliability,
+                "{shares:?}: {held} of {}",
+                shape.reliability
+            );
+        }
+    }
+
+    #[test]
+    fn the_series_matches_the_closed_form_for_an_even_split() {
+        // Two even splits of correlated normals have correlation (2/π) asin ρ, a
+        // result due to Sheppard. Solving must invert exactly that.
+        let shape = Intervals::new(&[0.5, 0.5]).shape;
+        for rho in [-0.8, -0.3, 0.1, 0.5, 0.8] {
+            let observed = 2.0 / std::f64::consts::PI * f64::asin(rho);
+            let solved = latent_correlation(observed, &shape, &shape, usize::MAX);
+            close(solved, rho, 2e-3);
+        }
+    }
+
+    #[test]
+    fn a_category_and_a_number_recover_their_latent_correlation() {
+        for rho in [-0.9, 0.3, 0.6, 0.9] {
+            let (number, latent) = bivariate(100_000, rho, 21);
+            let shares = vec![0.3, 0.45, 0.25];
+            let solved = latent_of(
+                &[number, cut(&latent)],
+                &[
+                    MarginalSpec::Fit(DistributionKind::Norm),
+                    MarginalSpec::Intervals(shares),
+                ],
+            );
+            close(solved, rho, 0.015);
+        }
+    }
+
+    #[test]
+    fn two_categories_recover_their_latent_correlation() {
+        for rho in [-0.8, 0.3, 0.6, 0.9] {
+            for (left, right) in [
+                (vec![0.5, 0.5], vec![0.5, 0.5]),
+                (vec![0.3, 0.45, 0.25], vec![0.6, 0.4]),
+                (vec![0.1, 0.2, 0.3, 0.4], vec![0.25; 4]),
+            ] {
+                let (a, b) = bivariate(100_000, rho, 23);
+                let solved = latent_of(
+                    &[cut(&a), cut(&b)],
+                    &[
+                        MarginalSpec::Intervals(left.clone()),
+                        MarginalSpec::Intervals(right.clone()),
+                    ],
+                );
+                close(solved, rho, 0.025);
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_rare_categories_do_not_gain_a_false_link() {
+        let shares = vec![0.99, 0.01];
+        let number_spec = MarginalSpec::Fit(DistributionKind::Norm);
+        let flag_spec = MarginalSpec::Intervals(shares);
+        let strong = |values: &[f64]| values.iter().filter(|v| v.abs() > 0.3).count();
+        let average =
+            |values: &[f64]| values.iter().map(|v| v.abs()).sum::<f64>() / values.len() as f64;
+        for rows in [300, 1000, 5000] {
+            let (mut with_number, mut with_flag) = (Vec::new(), Vec::new());
+            for seed in 0..40 {
+                let mut rng = SynthRng::new(1000 + seed);
+                let a: Vec<f64> = (0..rows).map(|_| rng.uniform()).collect();
+                let b: Vec<f64> = (0..rows).map(|_| rng.uniform()).collect();
+                let number: Vec<f64> = (0..rows).map(|_| rng.normal()).collect();
+                with_number.push(latent_of(
+                    &[number, a.clone()],
+                    &[number_spec.clone(), flag_spec.clone()],
+                ));
+                let flags = latent_of(
+                    &[a.clone(), b.clone()],
+                    &[flag_spec.clone(), flag_spec.clone()],
+                );
+                with_flag.push(flags);
+                // The flags can look linked only if chance really did put them on the
+                // same rows, and then the link is what this sample shows.
+                let overlap = a.iter().zip(&b).filter(|(x, y)| **x >= 0.99 && **y >= 0.99);
+                assert!(
+                    flags.abs() <= 0.3 || overlap.count() > 0,
+                    "{rows} rows, seed {seed}: {flags} with no overlap"
+                );
+            }
+            assert!(average(&with_number) < 0.1, "{with_number:?}");
+            assert!(strong(&with_number) <= 1, "{with_number:?}");
+            assert!(average(&with_flag) < 0.1, "{with_flag:?}");
+        }
+    }
+
+    #[test]
+    fn linked_rare_categories_keep_their_link() {
+        // The same rare rows in both columns, at sizes the unrelated case above checks.
+        let shares = vec![0.99, 0.01];
+        for rows in [300, 1000, 5000] {
+            let mut rng = SynthRng::new(40);
+            let a: Vec<f64> = (0..rows).map(|_| rng.uniform()).collect();
+            let solved = latent_of(
+                &[a.clone(), a],
+                &[
+                    MarginalSpec::Intervals(shares.clone()),
+                    MarginalSpec::Intervals(shares.clone()),
+                ],
+            );
+            assert!(solved > 0.9, "{rows} rows: {solved}");
+        }
+    }
+
+    #[test]
+    fn a_weak_link_stays_as_seen_when_it_is_within_noise() {
+        // Below the gate, nothing is scaled up.
+        let shape = Intervals::new(&[0.99, 0.01]).shape;
+        close(latent_correlation(0.05, &shape, &shape, 1000), 0.05, 0.0);
+        let rows = 1000;
+        let above = 2.0 * NOISE_GATE / f64::sqrt(rows as f64);
+        assert!(latent_correlation(above, &shape, &shape, rows) > above);
+    }
+
+    /// A number and two categories cut from correlated normals, with a known answer.
+    fn linked_columns(rows: usize, seed: u64) -> (Vec<Vec<f64>>, Vec<MarginalSpec>, Vec<Vec<f64>>) {
+        let mut rng = SynthRng::new(seed);
+        let (mut number, mut first, mut second) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..rows {
+            let shared = rng.normal();
+            number.push(0.8 * shared + 0.6 * rng.normal());
+            first.push(norm_cdf(0.8 * shared + 0.6 * rng.normal()));
+            second.push(norm_cdf(0.6 * shared + 0.8 * rng.normal()));
+        }
+        let columns = vec![number, first, second];
+        let specs = vec![
+            MarginalSpec::Fit(DistributionKind::Norm),
+            MarginalSpec::Intervals(vec![0.3, 0.45, 0.25]),
+            MarginalSpec::Intervals(vec![0.6, 0.4]),
+        ];
+        let upper = vec![vec![], vec![0.3, 0.75, 1.0], vec![0.6, 1.0]];
+        (columns, specs, upper)
+    }
+
+    fn ends(upper: &[Vec<f64>]) -> Vec<Option<&[f64]>> {
+        upper
+            .iter()
+            .map(|ends| (!ends.is_empty()).then_some(ends.as_slice()))
+            .collect()
+    }
+
+    #[test]
+    fn scores_drawn_within_intervals_have_the_fitted_correlation() {
+        let (columns, specs, upper) = linked_columns(40_000, 31);
+        let copula = Copula::fit_specs(&columns, &specs, &Job::silent()).unwrap();
+        // The planted latent correlations: 0.64, 0.48 and 0.48.
+        close(copula.correlation().get(1, 0), 0.64, 0.03);
+        close(copula.correlation().get(2, 0), 0.48, 0.03);
+        close(copula.correlation().get(2, 1), 0.48, 0.03);
+        let scores = copula
+            .scores_within_intervals(&columns, &ends(&upper), 5)
+            .unwrap();
+        close(pearson(&scores[0], &scores[1]), 0.64, 0.03);
+        close(pearson(&scores[0], &scores[2]), 0.48, 0.03);
+        close(pearson(&scores[1], &scores[2]), 0.48, 0.03);
+        for column in &scores {
+            close(mean(column), 0.0, 0.03);
+            close(std(column), 1.0, 0.03);
+        }
+    }
+
+    #[test]
+    fn scores_stay_inside_their_category_s_interval() {
+        let (columns, specs, upper) = linked_columns(5000, 32);
+        let copula = Copula::fit_specs(&columns, &specs, &Job::silent()).unwrap();
+        let scores = copula
+            .scores_within_intervals(&columns, &ends(&upper), 6)
+            .unwrap();
+        for (position, ends) in upper.iter().enumerate().skip(1) {
+            let bin = |u: f64| ends.partition_point(|end| *end <= u);
+            for (value, score) in columns[position].iter().zip(&scores[position]) {
+                assert_eq!(bin(*value), bin(norm_cdf(*score)), "{value} and {score}");
+            }
+        }
+        // A number's score is exactly what its marginal gives.
+        for (value, score) in columns[0].iter().zip(&scores[0]) {
+            close(*score, copula.marginals()[0].to_normal(*value), 0.0);
+        }
+    }
+
+    #[test]
+    fn scores_within_intervals_do_not_depend_on_thread_count() {
+        let (columns, specs, upper) = linked_columns(10_000, 33);
+        let copula = Copula::fit_specs(&columns, &specs, &Job::silent()).unwrap();
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    copula
+                        .scores_within_intervals(&columns, &ends(&upper), 7)
+                        .unwrap()
+                })
+        };
+        assert_eq!(run(1), run(4));
+    }
+
+    #[test]
+    fn truncated_draws_handle_infinite_ends_and_far_tails() {
+        let mut rng = SynthRng::new(34);
+        // A range far from the mean holds no probability in f64.
+        close(truncated_normal(50.0, 1.0, 0.0, 1.0, &mut rng), 1.0, 0.0);
+        close(truncated_normal(-50.0, 1.0, 0.0, 1.0, &mut rng), 0.0, 0.0);
+        // Open ranges match the half-normal's mean, 2φ(0).
+        let draws: Vec<f64> = (0..50_000)
+            .map(|_| truncated_normal(0.0, 1.0, 0.0, f64::INFINITY, &mut rng))
+            .collect();
+        close(mean(&draws), 2.0 * norm_pdf(0.0), 0.02);
+        assert!(draws.iter().all(|draw| draw.is_finite() && *draw >= 0.0));
+        let draws: Vec<f64> = (0..50_000)
+            .map(|_| truncated_normal(0.0, 1.0, f64::NEG_INFINITY, 0.0, &mut rng))
+            .collect();
+        close(mean(&draws), -2.0 * norm_pdf(0.0), 0.02);
+    }
+
+    #[test]
+    fn scores_within_intervals_reject_mismatched_inputs() {
+        let (columns, specs, upper) = linked_columns(100, 35);
+        let copula = Copula::fit_specs(&columns, &specs, &Job::silent()).unwrap();
+        assert!(
+            copula
+                .scores_within_intervals(&columns[..2], &ends(&upper), 1)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_constant_category_has_no_correlation() {
+        let (number, latent) = bivariate(1000, 0.9, 24);
+        let solved = latent_of(
+            &[number, cut(&latent)],
+            &[
+                MarginalSpec::Fit(DistributionKind::Norm),
+                MarginalSpec::Intervals(vec![1.0]),
+            ],
+        );
+        close(solved, 0.0, 1e-12);
     }
 
     #[test]

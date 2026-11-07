@@ -308,6 +308,90 @@ fn a_model_config_file_selects_settings() {
 }
 
 #[test]
+fn linked_tables_train_and_generate_from_the_command_line() {
+    let folder = TempFolder::new("linked");
+    let real = folder.path("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let mut parents = String::from("store_id,size\n");
+    let mut children = String::from("sale_id,store_id,amount\n");
+    let mut sale = 0;
+    for store in 0..60 {
+        parents.push_str(&format!("S{store:03},{}\n", store % 7));
+        for _ in 0..(1 + store % 5) {
+            children.push_str(&format!(
+                "T{sale:04},S{store:03},{}\n",
+                10 + (store % 7) * 3 + sale % 4
+            ));
+            sale += 1;
+        }
+    }
+    let (stores, sales) = (format!("{real}/stores.csv"), format!("{real}/sales.csv"));
+    std::fs::write(&stores, parents).unwrap();
+    std::fs::write(&sales, children).unwrap();
+    let metadata = folder.path("m.json");
+    let detected = run_ok(&["detect", &stores, &sales, "--output", &metadata]);
+    assert!(detected.contains("1 relationship(s)"), "{detected}");
+
+    let model = folder.path("m.srm");
+    let trained = run_ok(&[
+        "--quiet",
+        "fit",
+        &stores,
+        &sales,
+        "--metadata",
+        &metadata,
+        "--output",
+        &model,
+    ]);
+    assert!(trained.contains("Trained on 2 tables"), "{trained}");
+
+    let output = folder.path("synthetic");
+    let sampled = run_ok(&[
+        "--quiet", "sample", &model, "--scale", "0.5", "--output", &output, "--seed", "3",
+    ]);
+    assert!(sampled.contains("stores.csv"), "{sampled}");
+    let new_stores = std::fs::read_to_string(format!("{output}/stores.csv")).unwrap();
+    assert_eq!(new_stores.lines().count(), 31);
+
+    let evaluation = run_ok(&[
+        "evaluate",
+        "--real",
+        &real,
+        "--synthetic",
+        &output,
+        "--metadata",
+        &metadata,
+    ]);
+    assert!(evaluation.contains("Cardinality"), "{evaluation}");
+    assert!(
+        evaluation.contains("Relationship Validity: 100.0%"),
+        "{evaluation}"
+    );
+}
+
+#[test]
+fn a_single_table_model_needs_a_row_count() {
+    let folder = TempFolder::new("rows");
+    let data = folder.path("t.csv");
+    let metadata = folder.path("m.json");
+    let model = folder.path("m.srm");
+    write_bookings(Path::new(&data), 50);
+    run_ok(&["detect", &data, "--output", &metadata]);
+    run_ok(&[
+        "--quiet",
+        "fit",
+        &data,
+        "--metadata",
+        &metadata,
+        "--output",
+        &model,
+    ]);
+    let failure = run(&["sample", &model, "--output", &folder.path("o.csv")]);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("--rows"));
+}
+
+#[test]
 fn errors_are_plain_and_exit_non_zero() {
     let folder = TempFolder::new("errors");
     let data = folder.path("t.csv");

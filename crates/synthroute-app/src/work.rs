@@ -7,17 +7,21 @@ use std::sync::Arc;
 
 use synthroute::split::train_holdout;
 use synthroute::{
-    ColumnMeta, Condition, Constraint, Dataset, Job, Metadata, Result, RuleFinderOptions,
-    SampleOptions, SynthError, Synthesizer, Table, TableMeta, Value, find_rules,
+    ColumnMeta, Condition, Constraint, Dataset, Job, Metadata, ModelKind, MultiSynthesizer, Result,
+    RuleFinderOptions, SampleOptions, SynthError, Synthesizer, Table, TableMeta, Value, find_rules,
+    model_kind,
 };
 use synthroute_core::pii_radar::{PiiFinding, ScanOptions, scan_against_metadata};
 use synthroute_eval::{
-    AuditOptions, column_comparison, diagnostic_hints, diagnostic_single, pair_grid, privacy_audit,
-    quality_hints, quality_single,
+    AuditOptions, HintLevel, column_comparison, diagnostic, diagnostic_hints, pair_grid,
+    privacy_audit, quality, quality_hints,
 };
 
 use crate::jobs::LoadedFiles;
-use crate::state::{GenerateSettings, LoadedTable, Scores, TrainSettings, TrainedModel, profile};
+use crate::state::{
+    GenerateSettings, LoadedTable, ModelChoice, ModelHandle, Scores, TrainSettings, TrainedModel,
+    profile,
+};
 
 /// A file's name without its extension, as a table name.
 pub fn table_name_for(path: &Path) -> String {
@@ -121,44 +125,120 @@ pub fn suggest_rules(
     )
 }
 
-/// Metadata for just one table of a project.
-fn single_table_metadata(metadata: &Metadata, name: &str) -> Result<Metadata> {
-    Ok(Metadata::single(name, metadata.table(name)?.clone()))
+fn make_parent_folder(path: &Path) -> Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)
+            .map_err(|e| SynthError::io(folder.display().to_string(), e))?;
+    }
+    Ok(())
 }
 
-/// Trains on one table, holding rows back as settings ask, and saves the model.
+/// Trains the model the settings choose, and saves it. Single-table models hold rows
+/// back as settings ask. Linked tables can't be split without breaking their links.
 pub fn train_model(
-    table_name: &str,
-    table: &Table,
+    active_table: &str,
+    data: &Dataset,
     metadata: &Metadata,
-    rules: &[Constraint],
+    rules: &BTreeMap<String, Vec<Constraint>>,
     settings: &TrainSettings,
     model_path: &Path,
     job: &Job,
 ) -> Result<TrainedModel> {
-    let metadata = single_table_metadata(metadata, table_name)?;
-    let (train, holdout) = if settings.holdout_share > 0.0 {
-        let (train, holdout) = train_holdout(table, settings.holdout_share, settings.seed);
-        (train, (holdout.nrows() > 0).then_some(holdout))
-    } else {
-        (table.clone(), None)
-    };
-    let mut synthesizer =
-        Synthesizer::new(&metadata, settings.model_config())?.with_seed(settings.seed);
-    synthesizer.set_constraints(rules.to_vec());
-    synthesizer.fit(&train, job)?;
-    job.stage("Saving the model");
-    if let Some(folder) = model_path.parent() {
-        std::fs::create_dir_all(folder)
-            .map_err(|e| SynthError::io(folder.display().to_string(), e))?;
+    make_parent_folder(model_path)?;
+    match settings.model {
+        ModelChoice::GaussianCopula => {
+            let table = data
+                .get(active_table)
+                .ok_or_else(|| SynthError::UnknownTable(active_table.to_string()))?;
+            let single = Metadata::single(active_table, metadata.table(active_table)?.clone());
+            let (train, holdout) = if settings.holdout_share > 0.0 {
+                let (train, holdout) = train_holdout(table, settings.holdout_share, settings.seed);
+                (train, (holdout.nrows() > 0).then_some(holdout))
+            } else {
+                (table.clone(), None)
+            };
+            let mut synthesizer = Synthesizer::new(&single, settings.model_config(active_table))?
+                .with_seed(settings.seed);
+            synthesizer.set_constraints(rules.get(active_table).cloned().unwrap_or_default());
+            synthesizer.fit(&train, job)?;
+            job.stage("Saving the model");
+            synthesizer.save(model_path)?;
+            let one = |rows: Table| -> Dataset {
+                [(active_table.to_string(), rows)].into_iter().collect()
+            };
+            Ok(TrainedModel {
+                handle: ModelHandle::Single(Arc::new(synthesizer)),
+                path: model_path.to_path_buf(),
+                train: one(train),
+                holdout: holdout.map(one),
+            })
+        }
+        ModelChoice::MultiTable => {
+            let tables: Vec<String> = metadata.tables.keys().cloned().collect();
+            let mut synthesizer = MultiSynthesizer::new(metadata, settings.hma_config(&tables))?
+                .with_seed(settings.seed);
+            for (table, table_rules) in rules {
+                if metadata.tables.contains_key(table) {
+                    synthesizer.set_constraints(table, table_rules.clone())?;
+                }
+            }
+            synthesizer.fit(data, job)?;
+            job.stage("Saving the model");
+            synthesizer.save(model_path)?;
+            Ok(TrainedModel {
+                handle: ModelHandle::Multi(Arc::new(synthesizer)),
+                path: model_path.to_path_buf(),
+                train: data.clone(),
+                holdout: None,
+            })
+        }
     }
-    synthesizer.save(model_path)?;
-    Ok(TrainedModel {
-        synthesizer: Arc::new(synthesizer),
-        path: model_path.to_path_buf(),
-        train,
-        holdout,
+}
+
+/// Loads a saved model of any kind.
+pub fn load_model(path: &Path) -> Result<ModelHandle> {
+    Ok(match model_kind(path)? {
+        ModelKind::MultiTable => ModelHandle::Multi(Arc::new(MultiSynthesizer::load(path)?)),
+        _ => ModelHandle::Single(Arc::new(Synthesizer::load(path)?)),
     })
+}
+
+/// Saves a model of any kind.
+pub fn save_model(handle: &ModelHandle, path: &Path) -> Result<()> {
+    match handle {
+        ModelHandle::Single(model) => model.save(path),
+        ModelHandle::Multi(model) => model.save(path),
+    }
+}
+
+/// True if a saved model trained on exactly these rows.
+pub fn model_matches_data(handle: &ModelHandle, train: &Dataset) -> bool {
+    let metadata = handle.metadata();
+    let fingerprint = |name: &str, table: &Table| -> Option<String> {
+        table
+            .conform(metadata.table(name).ok()?)
+            .ok()
+            .map(|rows| rows.fingerprint())
+    };
+    match handle {
+        ModelHandle::Single(model) => {
+            let Ok((name, _)) = metadata.only_table() else {
+                return false;
+            };
+            train
+                .get(name)
+                .and_then(|table| fingerprint(name, table))
+                .as_deref()
+                == model.data_fingerprint()
+        }
+        ModelHandle::Multi(model) => model.data_fingerprints().iter().all(|(name, expected)| {
+            train
+                .get(name)
+                .and_then(|table| fingerprint(name, table))
+                .as_ref()
+                == Some(expected)
+        }),
+    }
 }
 
 /// Reads what the Generate screen's conditions ask for. Blank rows are skipped.
@@ -180,73 +260,136 @@ pub fn parse_conditions(
 
 /// Generates rows.
 pub fn generate_rows(
-    synthesizer: &Synthesizer,
+    handle: &ModelHandle,
     settings: &GenerateSettings,
     job: &Job,
-) -> Result<Table> {
+) -> Result<Dataset> {
     job.stage("Generating rows");
-    let values = parse_conditions(synthesizer, settings)?;
-    let options = SampleOptions {
-        seed: settings.seed,
-        batch_size: (settings.batch_size > 0).then_some(settings.batch_size),
-        max_tries_per_batch: settings.max_tries.max(1),
-    };
-    synthesizer.sample_conditions(
-        &[Condition {
-            rows: settings.rows,
-            values,
-        }],
-        &options,
-        job,
-    )
+    match handle {
+        ModelHandle::Single(synthesizer) => {
+            let values = parse_conditions(synthesizer, settings)?;
+            let options = SampleOptions {
+                seed: settings.seed,
+                batch_size: (settings.batch_size > 0).then_some(settings.batch_size),
+                max_tries_per_batch: settings.max_tries.max(1),
+            };
+            let table = synthesizer.sample_conditions(
+                &[Condition {
+                    rows: settings.rows,
+                    values,
+                }],
+                &options,
+                job,
+            )?;
+            Ok([(synthesizer.table_name().to_string(), table)]
+                .into_iter()
+                .collect())
+        }
+        ModelHandle::Multi(synthesizer) => {
+            synthesizer.sample_scale(settings.scale, settings.seed, job)
+        }
+    }
 }
 
 /// Scores generated data against the real rows, for quality, validity and privacy.
-pub fn score(model: &TrainedModel, synthetic: &Table, job: &Job) -> Result<Scores> {
-    let metadata = model.synthesizer.metadata();
-    let (_, meta) = metadata.only_table()?;
+pub fn score(model: &TrainedModel, synthetic: &Dataset, job: &Job) -> Result<Scores> {
+    let metadata = model.handle.metadata();
     job.stage("Scoring quality");
-    let quality = quality_single(&model.train, synthetic, meta)?;
+    let quality_report = quality(&model.train, synthetic, &metadata)?;
     job.check()?;
     job.stage("Checking validity");
-    let diagnostic = diagnostic_single(&model.train, synthetic, meta)?;
+    let diagnostic_report = diagnostic(&model.train, synthetic, &metadata)?;
     job.check()?;
     job.stage("Checking privacy");
-    // A table with only keys and fake columns has nothing an audit can compare.
-    let audit = privacy_audit(
-        &model.train,
-        model.holdout.as_ref(),
-        synthetic,
-        meta,
-        &AuditOptions::default(),
-    )
-    .ok();
-    job.stage("Preparing charts");
-    let mut comparisons = Vec::new();
-    for name in meta.columns.keys() {
-        if let Some(comparison) = column_comparison(&model.train, synthetic, meta, name)? {
-            comparisons.push(comparison);
+    let mut audits = Vec::new();
+    let mut comparisons = BTreeMap::new();
+    let mut pairs = BTreeMap::new();
+    for (name, meta) in &metadata.tables {
+        let real = model
+            .train
+            .get(name)
+            .ok_or_else(|| SynthError::UnknownTable(name.clone()))?;
+        let generated = synthetic
+            .get(name)
+            .ok_or_else(|| SynthError::UnknownTable(name.clone()))?;
+        let holdout = model.holdout.as_ref().and_then(|data| data.get(name));
+        // A table of only keys and fake columns has nothing an audit can compare.
+        if let Ok(audit) = privacy_audit(real, holdout, generated, meta, &AuditOptions::default()) {
+            audits.push((name.clone(), audit));
+        }
+        let mut charts = Vec::new();
+        for column in meta.columns.keys() {
+            if !is_foreign_key(&metadata, name, column)
+                && let Some(chart) = column_comparison(real, generated, meta, column)?
+            {
+                charts.push(chart);
+            }
+        }
+        comparisons.insert(name.clone(), charts);
+        pairs.insert(name.clone(), pair_grid(real, generated, meta)?);
+        job.check()?;
+    }
+    let (mut quality_report, mut diagnostic_report) = (quality_report, diagnostic_report);
+    if metadata.tables.len() == 1 {
+        // With one table, its name on every line only adds noise.
+        for score in quality_report
+            .column_shapes
+            .iter_mut()
+            .chain(&mut diagnostic_report.data_validity)
+        {
+            score.table.clear();
+        }
+        for pair in &mut quality_report.pair_trends {
+            pair.table.clear();
         }
     }
-    let pairs = Some(pair_grid(&model.train, synthetic, meta)?);
-    let mut hints = diagnostic_hints(&diagnostic);
-    hints.extend(quality_hints(&quality));
+    let mut hints = diagnostic_hints(&diagnostic_report);
+    hints.extend(quality_hints(&quality_report));
     hints.sort_by_key(|hint| hint.level);
     // "All passed" and "no weak spots" only matter when they're the whole story.
-    if hints
-        .iter()
-        .any(|hint| hint.level != synthroute_eval::HintLevel::Good)
-    {
-        hints.retain(|hint| hint.level != synthroute_eval::HintLevel::Good);
+    if hints.iter().any(|hint| hint.level != HintLevel::Good) {
+        hints.retain(|hint| hint.level != HintLevel::Good);
     }
     Ok(Scores {
-        quality,
-        diagnostic,
-        audit,
+        quality: quality_report,
+        diagnostic: diagnostic_report,
+        audits,
         hints,
         comparisons,
         pairs,
     })
+}
+
+fn is_foreign_key(metadata: &Metadata, table: &str, column: &str) -> bool {
+    metadata
+        .parents_of(table)
+        .iter()
+        .any(|relationship| relationship.child_foreign_key == column)
+}
+
+/// Writes generated tables as CSV files in a folder, named after each table.
+pub fn write_tables(
+    data: &Dataset,
+    metadata: &Metadata,
+    folder: &Path,
+    suffix: &str,
+) -> Result<BTreeMap<String, PathBuf>> {
+    std::fs::create_dir_all(folder).map_err(|e| SynthError::io(folder.display().to_string(), e))?;
+    let mut paths = BTreeMap::new();
+    for (name, table) in data {
+        let path = folder.join(format!("{name}{suffix}.csv"));
+        table.write_csv(&path, Some(metadata.table(name)?))?;
+        paths.insert(name.clone(), path);
+    }
+    Ok(paths)
+}
+
+/// Writes the fictional linked sample tables to files.
+pub fn write_linked_sample_data(folder: &Path, stations: usize) -> Result<Vec<PathBuf>> {
+    let (data, metadata) = synthroute::demo::station_rentals(stations, 7);
+    Ok(write_tables(&data, &metadata, folder, "")?
+        .into_values()
+        .collect())
 }
 
 /// Writes the fictional sample dataset to a file, so it behaves like any other data.
@@ -267,6 +410,7 @@ pub fn project_folder(data_folder: &Path, project_id: i64) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::ConditionRow;
     use synthroute::{ColumnData, DistributionKind};
 
     struct TempFolder(PathBuf);
@@ -290,6 +434,14 @@ mod tests {
     fn loaded_sample(folder: &TempFolder) -> LoadedFiles {
         let path = write_sample_data(&folder.0, 1000).unwrap();
         load_files(&[path], None, &Job::silent()).unwrap()
+    }
+
+    fn dataset_of(files: &LoadedFiles) -> Dataset {
+        files
+            .tables
+            .iter()
+            .map(|(name, loaded)| (name.clone(), loaded.table.clone()))
+            .collect()
     }
 
     #[test]
@@ -367,11 +519,14 @@ mod tests {
             seed: 3,
             ..TrainSettings::default()
         };
+        let rules = [(name.clone(), synthroute::demo::bike_rental_rules())]
+            .into_iter()
+            .collect();
         let model = train_model(
             &name,
-            &loaded.tables[0].1.table,
+            &dataset_of(&loaded),
             &loaded.metadata,
-            &synthroute::demo::bike_rental_rules(),
+            &rules,
             &settings,
             &folder.0.join("nested").join("model.srm"),
             &Job::silent(),
@@ -384,17 +539,18 @@ mod tests {
     fn training_holds_back_rows_and_saves_the_model() {
         let folder = TempFolder::new("train");
         let (model, _) = sample_model(&folder, 0.2);
-        assert_eq!(model.train.nrows(), 800);
-        assert_eq!(model.holdout.as_ref().unwrap().nrows(), 200);
+        assert_eq!(model.train_rows(), 800);
+        assert_eq!(model.holdout_rows(), 200);
         assert!(model.path.exists());
-        assert!(Synthesizer::load(&model.path).is_ok());
+        assert!(load_model(&model.path).is_ok());
+        assert!(model_matches_data(&model.handle, &model.train));
     }
 
     #[test]
     fn holding_back_nothing_trains_on_every_row() {
         let folder = TempFolder::new("no-holdout");
         let (model, _) = sample_model(&folder, 0.0);
-        assert_eq!(model.train.nrows(), 1000);
+        assert_eq!(model.train_rows(), 1000);
         assert!(model.holdout.is_none());
     }
 
@@ -407,10 +563,11 @@ mod tests {
             seed: 4,
             ..GenerateSettings::default()
         };
-        let synthetic = generate_rows(&model.synthesizer, &settings, &Job::silent()).unwrap();
-        assert_eq!(synthetic.nrows(), 800);
+        let synthetic = generate_rows(&model.handle, &settings, &Job::silent()).unwrap();
+        let table = &synthetic["bike_rentals"];
+        assert_eq!(table.nrows(), 800);
         assert!(
-            !synthetic
+            !table
                 .column("rider_email")
                 .unwrap()
                 .data
@@ -426,14 +583,13 @@ mod tests {
             "{}",
             scores.diagnostic.overall
         );
-        let audit = scores.audit.as_ref().unwrap();
-        assert!(audit.holdout_distance.is_some());
-        assert!(!scores.comparisons.is_empty());
+        assert!(scores.audits[0].1.holdout_distance.is_some());
         assert!(!scores.hints.is_empty());
         // Keys and fake columns have no chart.
+        let charts = &scores.comparisons["bike_rentals"];
+        assert!(!charts.is_empty());
         assert!(
-            scores
-                .comparisons
+            charts
                 .iter()
                 .all(|c| c.column != "rental_id" && c.column != "rider_email")
         );
@@ -446,28 +602,28 @@ mod tests {
         let settings = GenerateSettings {
             rows: 50,
             conditions: vec![
-                crate::state::ConditionRow {
+                ConditionRow {
                     column: "plan".to_string(),
                     value: "member".to_string(),
                 },
-                crate::state::ConditionRow::default(),
+                ConditionRow::default(),
             ],
             ..GenerateSettings::default()
         };
-        let synthetic = generate_rows(&model.synthesizer, &settings, &Job::silent()).unwrap();
-        let ColumnData::Str(plans) = &synthetic.column("plan").unwrap().data else {
+        let synthetic = generate_rows(&model.handle, &settings, &Job::silent()).unwrap();
+        let ColumnData::Str(plans) = &synthetic["bike_rentals"].column("plan").unwrap().data else {
             panic!("plan should be text");
         };
         assert!(plans.iter().flatten().all(|plan| plan == "member"));
 
         let bad = GenerateSettings {
-            conditions: vec![crate::state::ConditionRow {
+            conditions: vec![ConditionRow {
                 column: "minutes".to_string(),
                 value: "many".to_string(),
             }],
             ..GenerateSettings::default()
         };
-        assert!(generate_rows(&model.synthesizer, &bad, &Job::silent()).is_err());
+        assert!(generate_rows(&model.handle, &bad, &Job::silent()).is_err());
     }
 
     #[test]
@@ -495,24 +651,102 @@ mod tests {
     fn settings_reach_the_model() {
         let folder = TempFolder::new("settings");
         let loaded = loaded_sample(&folder);
-        let (name, table) = &loaded.tables[0];
+        let name = &loaded.tables[0].0;
         let settings = TrainSettings {
             default_distribution: DistributionKind::Norm,
             ..TrainSettings::default()
         };
         let model = train_model(
             name,
-            &table.table,
+            &dataset_of(&loaded),
             &loaded.metadata,
-            &[],
+            &BTreeMap::new(),
             &settings,
             &folder.0.join("m.srm"),
             &Job::silent(),
         )
         .unwrap();
+        let ModelHandle::Single(synthesizer) = &model.handle else {
+            panic!("expected a single-table model");
+        };
         assert_eq!(
-            model.synthesizer.learned_distributions().unwrap()["price"].distribution,
+            synthesizer.learned_distributions().unwrap()["price"].distribution,
             "norm"
         );
+    }
+
+    #[test]
+    fn linked_tables_train_generate_and_score() {
+        let folder = TempFolder::new("linked");
+        let paths = write_linked_sample_data(&folder.0, 200).unwrap();
+        let loaded = load_files(&paths, None, &Job::silent()).unwrap();
+        assert_eq!(
+            loaded.metadata.relationships.len(),
+            1,
+            "{:?}",
+            loaded.metadata
+        );
+        let settings = TrainSettings {
+            model: ModelChoice::MultiTable,
+            ..TrainSettings::default()
+        };
+        let model = train_model(
+            "stations",
+            &dataset_of(&loaded),
+            &loaded.metadata,
+            &BTreeMap::new(),
+            &settings,
+            &folder.0.join("m.srm"),
+            &Job::silent(),
+        )
+        .unwrap();
+        assert!(model.holdout.is_none());
+        assert!(matches!(
+            load_model(&model.path).unwrap(),
+            ModelHandle::Multi(_)
+        ));
+        assert!(model_matches_data(&model.handle, &model.train));
+
+        let generate = GenerateSettings {
+            scale: 0.5,
+            seed: 2,
+            ..GenerateSettings::default()
+        };
+        let synthetic = generate_rows(&model.handle, &generate, &Job::silent()).unwrap();
+        assert_eq!(synthetic["stations"].nrows(), 100);
+        let scores = score(&model, &synthetic, &Job::silent()).unwrap();
+        assert!(
+            scores
+                .quality
+                .properties
+                .iter()
+                .any(|p| p.name == "Cardinality")
+        );
+        assert_eq!(scores.audits.len(), 2);
+        // Foreign keys aren't scored or charted as columns.
+        assert!(
+            scores.comparisons["rentals"]
+                .iter()
+                .all(|chart| chart.column != "station_id")
+        );
+        let paths = write_tables(
+            &synthetic,
+            &model.handle.metadata(),
+            &folder.0.join("out"),
+            "",
+        )
+        .unwrap();
+        assert!(paths["stations"].exists() && paths["rentals"].exists());
+    }
+
+    #[test]
+    fn changed_data_no_longer_matches_a_saved_model() {
+        let folder = TempFolder::new("stale");
+        let (model, _) = sample_model(&folder, 0.0);
+        let mut other = model.train.clone();
+        let table = other.get_mut("bike_rentals").unwrap();
+        let shorter = table.take(&[0, 1, 2]);
+        *table = shorter;
+        assert!(!model_matches_data(&model.handle, &other));
     }
 }

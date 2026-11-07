@@ -12,10 +12,9 @@ const MAGIC: &[u8; 4] = b"SRM1";
 const FORMAT_VERSION: u32 = 1;
 
 /// What a model file holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
-#[allow(dead_code)] // MultiTable and Sequential arrive with their models.
-pub(crate) enum Kind {
+pub enum Kind {
     SingleTable = 1,
     MultiTable = 2,
     Sequential = 3,
@@ -29,6 +28,25 @@ impl Kind {
             3 => "a sequential model",
             _ => "an unknown kind of model",
         }
+    }
+}
+
+/// Reads which kind of model a file holds, without loading it.
+pub fn model_kind(path: &Path) -> Result<Kind> {
+    let display = path.display().to_string();
+    let bytes = std::fs::read(path).map_err(|e| SynthError::io(&display, e))?;
+    if bytes.len() < 9 || &bytes[..4] != MAGIC {
+        return Err(SynthError::ModelFile(format!(
+            "{display} isn't a SynthRoute model file"
+        )));
+    }
+    match bytes[8] {
+        1 => Ok(Kind::SingleTable),
+        2 => Ok(Kind::MultiTable),
+        3 => Ok(Kind::Sequential),
+        other => Err(SynthError::ModelFile(format!(
+            "{display} holds an unknown kind of model ({other})"
+        ))),
     }
 }
 

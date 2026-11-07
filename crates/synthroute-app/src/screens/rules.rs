@@ -258,6 +258,22 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
     let mut remove_rule = None;
     let mut add_rule = None;
 
+    let names: Vec<String> = project.metadata.tables.keys().cloned().collect();
+    if names.len() > 1 {
+        let mut choose = None;
+        ui.horizontal_wrapped(|ui| {
+            for name in &names {
+                if ui.selectable_label(*name == active, name).clicked() {
+                    choose = Some(name.clone());
+                }
+            }
+        });
+        if let Some(name) = choose {
+            project.active_table = Some(name);
+            project.draft_rule = DraftRule::default();
+        }
+    }
+
     section(ui, "Find rules in the data");
     muted(
         ui,
@@ -272,7 +288,12 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
     if !project.suggestions.is_empty() {
         ui.add_space(4.0);
         for row in &mut project.suggestions {
-            ui.checkbox(&mut row.selected, row.suggestion.rule.describe());
+            let label = if names.len() > 1 {
+                format!("{}: {}", row.table, row.suggestion.rule.describe())
+            } else {
+                row.suggestion.rule.describe()
+            };
+            ui.checkbox(&mut row.selected, label);
             ui.indent(("evidence", row.suggestion.rule.describe()), |ui| {
                 muted(ui, &row.suggestion.evidence);
             });
@@ -302,19 +323,25 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
     });
 
     section(ui, "Rules in use");
-    if project.rules.is_empty() {
+    if project.rule_count() == 0 {
         muted(
             ui,
             "None yet. Models will still learn patterns, but won't guarantee them.",
         );
     }
-    for (index, rule) in project.rules.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(rule.describe());
-            if ui.small_button("Remove").clicked() {
-                remove_rule = Some(index);
-            }
-        });
+    for (table, rules) in &project.rules {
+        for (index, rule) in rules.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if names.len() > 1 {
+                    ui.label(format!("{table}: {}", rule.describe()));
+                } else {
+                    ui.label(rule.describe());
+                }
+                if ui.small_button("Remove").clicked() {
+                    remove_rule = Some((table.clone(), index));
+                }
+            });
+        }
     }
 
     if find {
@@ -329,8 +356,8 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
             project.draft_rule = DraftRule::default();
         }
     }
-    if let Some(index) = remove_rule {
-        app.remove_rule(index);
+    if let Some((table, index)) = remove_rule {
+        app.remove_rule(&table, index);
     }
 }
 

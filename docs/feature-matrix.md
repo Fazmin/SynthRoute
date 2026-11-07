@@ -13,6 +13,7 @@ Every library capability, where it appears in the app, and the test that covers 
 | Predefined rules | Rules | Pending at milestone 11 |
 | Gaussian copula | Train | `milestone_gate_the_whole_route_works_in_both_themes` |
 | Save and load models | Train, reopening a project | `a_project_reopens_with_its_schema_rules_model_and_rows` |
+| Linked tables (HMA) | Data, Schema, Train, Generate, Evaluate | `milestone_gate_linked_tables_work_from_start_to_finish` |
 | Sampling | Generate | `milestone_gate_the_whole_route_works_in_both_themes` |
 | Conditional sampling | Generate | Pending at milestone 11 |
 | Quality, diagnostic, Privacy Audit | Evaluate | `milestone_gate_the_whole_route_works_in_both_themes` |
@@ -22,3 +23,7 @@ Every library capability, where it appears in the app, and the test that covers 
 **Library only, by design:**
 
 - Custom rules written in Rust (`CustomConstraint`). They're code, so the app offers comparison rules instead, which cover the same simple cases.
+
+**Known gaps:**
+
+- Linked tables are audited without a holdout set, so the app can't test them for memorized rows. The audit says so on screen. Splitting linked tables needs parents and their children kept together.

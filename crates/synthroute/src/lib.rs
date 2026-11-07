@@ -2,6 +2,7 @@
 
 pub mod constraints;
 pub mod demo;
+pub mod multi;
 mod persist;
 pub mod processor;
 pub mod rules;
@@ -10,14 +11,16 @@ pub mod split;
 pub mod transforms;
 
 pub use constraints::{CompareOp, Constraint, CustomConstraint};
+pub use multi::{HmaConfig, MultiSynthesizer};
+pub use persist::{Kind as ModelKind, model_kind};
 pub use rules::{RuleFinderOptions, RuleSuggestion, find_rules};
 pub use single::{
     CategoryEncoding, CommonOptions, Condition, GaussianCopulaConfig, LearnedDistribution,
     ModelConfig, SampleOptions, Synthesizer,
 };
 pub use synthroute_core::{
-    Column, ColumnData, ColumnMeta, Dataset, Job, Metadata, Result, Sdtype, SynthError, Table,
-    TableMeta, Value,
+    Column, ColumnData, ColumnMeta, Dataset, Job, Metadata, Relationship, Result, Sdtype,
+    SynthError, Table, TableMeta, Value,
 };
 pub use synthroute_stats::DistributionKind;
 

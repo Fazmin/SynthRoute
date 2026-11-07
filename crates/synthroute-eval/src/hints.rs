@@ -69,7 +69,7 @@ pub fn quality_hints(report: &QualityReport) -> Vec<Hint> {
         hints.push(Hint {
             level: HintLevel::Improve,
             message: format!(
-                "The link between {} and {} is weaker than in the real data (score {:.2}): train longer, try a neural model, or add a rule if the link is a hard requirement.",
+                "The link between {} and {} is weaker than in the real data (score {:.2}): try a neural model, or add a rule if the link is a hard requirement.",
                 location(&pair.table, &pair.column_a),
                 location(&pair.table, &pair.column_b),
                 pair.score

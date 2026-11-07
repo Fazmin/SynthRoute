@@ -62,6 +62,12 @@ Everything read to define SynthRoute's behavior. Add to this file whenever a new
 - Behboodian. On the Modes of a Mixture of Two Normal Distributions, 1970. Considered for merging; the direct dip test replaced it.
 - Habbema, Hermans, van den Broek. A Stepwise Discriminant Analysis Program, 1974; Duin. On the Choice of Smoothing Parameters for Parzen Estimators, 1976. Likelihood cross-validation for bandwidths.
 - Silverman. Density Estimation for Statistics and Data Analysis, 1986.
+- Olsson, Drasgow, Dorans. The Polyserial Correlation Coefficient, 1982.
+- Pearson. On the Correlation of Characters Not Quantitatively Measurable, 1900. The tetrachoric series.
+- Sheppard. On the Application of the Theory of Error to Cases of Normal Distribution and Normal Correlation, 1899. The closed form for an even split.
+- Mehler, 1866. The expansion of a bivariate normal density in Hermite polynomials.
+- Albert, Chib. Bayesian Analysis of Binary and Polychotomous Response Data, 1993. Truncated normal data augmentation.
+- Hoff. Extending the Rank Likelihood for Semiparametric Copula Estimation, 2007.
 - Marsaglia, Tsang. A Simple Method for Generating Gamma Variables, 2000.
 
 **Rust ecosystem**

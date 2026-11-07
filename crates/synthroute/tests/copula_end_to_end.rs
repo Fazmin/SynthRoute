@@ -158,6 +158,100 @@ fn a_category_keeps_its_dependence_on_a_number() {
 }
 
 #[test]
+fn a_category_set_by_a_number_keeps_its_full_strength() {
+    // `tier` is cut from `x` at ±0.5 standard deviations, so its outer bands have means
+    // of ±1.1411 standard deviations, from the truncated normal. A model that weakens
+    // the link draws these bands toward the middle.
+    let (synthesizer, table, metadata) = default_fit();
+    let synthetic = sample(&synthesizer, ROWS, 3);
+    let tiers = synthetic.column("tier").unwrap().data.as_labels();
+    let xs = synthetic.column("x").unwrap().data.as_numbers().unwrap();
+    let mean_for = |tier: &str| {
+        let values: Vec<f64> = tiers
+            .iter()
+            .zip(&xs)
+            .filter(|(t, _)| t.as_deref() == Some(tier))
+            .filter_map(|(_, x)| *x)
+            .collect();
+        values.iter().sum::<f64>() / values.len() as f64
+    };
+    assert!(
+        (mean_for("high") - 61.411).abs() < 1.5,
+        "{}",
+        mean_for("high")
+    );
+    assert!((mean_for("mid") - 50.0).abs() < 1.0, "{}", mean_for("mid"));
+    assert!(
+        (mean_for("low") - 38.589).abs() < 1.5,
+        "{}",
+        mean_for("low")
+    );
+    let report = quality_single(&table, &synthetic, only_table_meta(&metadata)).unwrap();
+    let link = report
+        .pair_trends
+        .iter()
+        .find(|pair| {
+            [pair.column_a.as_str(), pair.column_b.as_str()].contains(&"x")
+                && [pair.column_a.as_str(), pair.column_b.as_str()].contains(&"tier")
+        })
+        .expect("the pair is scored");
+    assert!(link.score > 0.85, "{link:?}");
+}
+
+#[test]
+fn unrelated_rare_gaps_stay_unrelated() {
+    // Two independent columns, each with a few missing values. Treating chance as a
+    // link would make them go missing together far more often than chance.
+    let rows = 2000;
+    let mut rng = SynthRng::new(45);
+    let gappy = |rng: &mut SynthRng| -> Vec<Option<f64>> {
+        (0..rows)
+            .map(|_| (!rng.bernoulli(0.02)).then(|| rng.normal()))
+            .collect()
+    };
+    let a = gappy(&mut rng);
+    let b = gappy(&mut rng);
+    let table = Table::new(vec![Column::num("a", a), Column::num("b", b)]).unwrap();
+    let metadata = Metadata::single(
+        "gaps",
+        TableMeta {
+            columns: [
+                ("a".to_string(), ColumnMeta::numerical()),
+                ("b".to_string(), ColumnMeta::numerical()),
+            ]
+            .into_iter()
+            .collect(),
+            ..TableMeta::default()
+        },
+    );
+    let mut synthesizer = Synthesizer::new(
+        &metadata,
+        ModelConfig::GaussianCopula(GaussianCopulaConfig::default()),
+    )
+    .unwrap();
+    synthesizer.fit(&table, &Job::silent()).unwrap();
+    let synthetic = sample(&synthesizer, 50_000, 4);
+    let missing = |name: &str| -> Vec<bool> {
+        synthetic
+            .column(name)
+            .unwrap()
+            .data
+            .as_numbers()
+            .unwrap()
+            .iter()
+            .map(Option::is_none)
+            .collect()
+    };
+    let (gap_a, gap_b) = (missing("a"), missing("b"));
+    let share = |flags: &[bool]| flags.iter().filter(|f| **f).count() as f64 / flags.len() as f64;
+    let together = gap_a.iter().zip(&gap_b).filter(|(x, y)| **x && **y).count() as f64 / 50_000.0;
+    assert!((share(&gap_a) - 0.02).abs() < 0.008, "{}", share(&gap_a));
+    assert!((share(&gap_b) - 0.02).abs() < 0.008, "{}", share(&gap_b));
+    // Chance alone gives 0.04% of rows.
+    assert!(together < 0.0012, "{together}");
+}
+
+#[test]
 fn missing_values_keep_their_rate() {
     let (synthesizer, _, _) = default_fit();
     let synthetic = sample(&synthesizer, ROWS, 4);

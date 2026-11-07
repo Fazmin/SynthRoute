@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, TryRecvError, unbounded};
-use synthroute::{Metadata, Result, RuleSuggestion, SynthError, Table};
+use synthroute::{Dataset, Metadata, Result, RuleSuggestion, SynthError};
 use synthroute_core::pii_radar::PiiFinding;
 use synthroute_core::{Job, JobEvent};
 
@@ -22,15 +22,18 @@ pub struct LoadedFiles {
 /// What finished work hands back.
 pub enum JobOutput {
     Loaded(LoadedFiles),
-    RulesFound(Vec<RuleSuggestion>),
+    RulesFound {
+        table: String,
+        found: Vec<RuleSuggestion>,
+    },
     Trained(TrainedModel),
-    Generated(Table),
+    Generated(Dataset),
     Scored(Box<Scores>),
     /// The whole route at once.
     QuickStart {
         metadata: Metadata,
         model: TrainedModel,
-        synthetic: Table,
+        synthetic: Dataset,
         scores: Box<Scores>,
     },
 }
@@ -156,14 +159,19 @@ pub fn describe_seconds(seconds: f64) -> String {
 /// A one-line result, for run history.
 pub fn output_summary(output: &JobOutput) -> String {
     match output {
-        JobOutput::Loaded(files) => format!("Loaded {} table(s)", files.tables.len()),
-        JobOutput::RulesFound(found) => format!("Found {} possible rule(s)", found.len()),
+        JobOutput::Loaded(files) => {
+            format!("Loaded {}", crate::app::table_count(files.tables.len()))
+        }
+        JobOutput::RulesFound { found, .. } => format!("Found {} possible rule(s)", found.len()),
         JobOutput::Trained(model) => format!(
             "Trained {} on {} rows",
-            model.synthesizer.parameters().name(),
-            model.train.nrows()
+            model.handle.name(),
+            model.train_rows()
         ),
-        JobOutput::Generated(table) => format!("Generated {} rows", table.nrows()),
+        JobOutput::Generated(data) => {
+            let rows: usize = data.values().map(synthroute::Table::nrows).sum();
+            format!("Generated {rows} rows")
+        }
         JobOutput::Scored(scores) => format!("Quality {:.1}%", scores.quality.overall * 100.0),
         JobOutput::QuickStart { scores, .. } => {
             format!(
@@ -199,10 +207,10 @@ mod tests {
                 job.stage("Working");
                 job.progress(0.5);
                 job.metric("loss", 3, 0.25);
-                Ok(JobOutput::RulesFound(Vec::new()))
+                Ok(JobOutput::Generated(Dataset::new()))
             },
         );
-        assert!(matches!(wait(&mut job), Ok(JobOutput::RulesFound(_))));
+        assert!(matches!(wait(&mut job), Ok(JobOutput::Generated(_))));
         assert_eq!(job.stage, "Working");
         assert_eq!(job.progress, Some(0.5));
         assert_eq!(job.metrics["loss"], vec![[3.0, 0.25]]);
@@ -233,7 +241,7 @@ mod tests {
                     job.check()?;
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                Ok(JobOutput::RulesFound(Vec::new()))
+                Ok(JobOutput::Generated(Dataset::new()))
             },
         );
         job.cancel();

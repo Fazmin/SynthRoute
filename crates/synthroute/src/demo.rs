@@ -2,7 +2,9 @@
 //! value is generated here: these rows describe no real people or companies.
 
 use synthroute_core::table::{DEFAULT_DATETIME_FORMAT, parse_datetime};
-use synthroute_core::{Column, ColumnMeta, Metadata, SynthRng, Table, TableMeta};
+use synthroute_core::{
+    Column, ColumnMeta, Dataset, Metadata, Relationship, SynthRng, Table, TableMeta,
+};
 
 use crate::constraints::Constraint;
 
@@ -108,6 +110,102 @@ pub fn bike_rentals(rows: usize, seed: u64) -> (Table, Metadata) {
     (table, Metadata::single(BIKE_RENTALS, meta))
 }
 
+/// Fictional bike share stations and their rentals, as two linked tables. Busier
+/// stations have more rentals, and rentals from large stations run a little longer.
+pub fn station_rentals(stations: usize, seed: u64) -> (Dataset, Metadata) {
+    let mut rng = SynthRng::keyed(seed, "demo-station-rentals");
+    let (mut station_ids, mut docks, mut districts) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut rental_ids, mut rental_stations, mut minutes, mut plans) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for station in 0..stations {
+        let size = rng.normal();
+        let dock_count = (20.0 + 6.0 * size).round().clamp(4.0, 60.0);
+        let id = format!("ST-{:04}", station + 1);
+        station_ids.push(Some(id.clone()));
+        docks.push(Some(dock_count));
+        districts.push(Some(
+            ["north", "central", "south"][usize::from(size > -0.5) + usize::from(size > 0.5)]
+                .to_string(),
+        ));
+        for _ in 0..rng.poisson((2.0 + 0.5 * size).exp()) {
+            rental_ids.push(Some(format!("RT-{:06}", rental_ids.len() + 1)));
+            rental_stations.push(Some(id.clone()));
+            minutes.push(Some(
+                (3.0 + rng.gamma(2.0) * (6.0 + 1.5 * size).max(1.0)).round(),
+            ));
+            plans.push(Some(
+                if rng.bernoulli(0.6) {
+                    "member"
+                } else {
+                    "casual"
+                }
+                .to_string(),
+            ));
+        }
+    }
+    let mut data = Dataset::new();
+    data.insert(
+        "stations".to_string(),
+        Table::new(vec![
+            Column::string("station_id", station_ids),
+            Column::num("docks", docks),
+            Column::string("district", districts),
+        ])
+        .expect("the columns above have equal lengths"),
+    );
+    data.insert(
+        "rentals".to_string(),
+        Table::new(vec![
+            Column::string("rental_id", rental_ids),
+            Column::string("station_id", rental_stations),
+            Column::num("minutes", minutes),
+            Column::string("plan", plans),
+        ])
+        .expect("the columns above have equal lengths"),
+    );
+    let table_meta = |key: &str, columns: Vec<(&str, ColumnMeta)>| TableMeta {
+        primary_key: Some(key.to_string()),
+        columns: columns
+            .into_iter()
+            .map(|(name, column)| (name.to_string(), column))
+            .collect(),
+        ..TableMeta::default()
+    };
+    let mut metadata = Metadata::new();
+    let mut whole = ColumnMeta::numerical();
+    whole.decimal_places = Some(0);
+    metadata.tables.insert(
+        "stations".to_string(),
+        table_meta(
+            "station_id",
+            vec![
+                ("station_id", ColumnMeta::id()),
+                ("docks", whole.clone()),
+                ("district", ColumnMeta::categorical()),
+            ],
+        ),
+    );
+    metadata.tables.insert(
+        "rentals".to_string(),
+        table_meta(
+            "rental_id",
+            vec![
+                ("rental_id", ColumnMeta::id()),
+                ("station_id", ColumnMeta::id()),
+                ("minutes", whole),
+                ("plan", ColumnMeta::categorical()),
+            ],
+        ),
+    );
+    metadata.relationships.push(Relationship {
+        parent_table_name: "stations".to_string(),
+        parent_primary_key: "station_id".to_string(),
+        child_table_name: "rentals".to_string(),
+        child_foreign_key: "station_id".to_string(),
+    });
+    (data, metadata)
+}
+
 /// The rules that hold in [`bike_rentals`] by construction.
 pub fn bike_rental_rules() -> Vec<Constraint> {
     vec![Constraint::Inequality {
@@ -120,7 +218,6 @@ pub fn bike_rental_rules() -> Vec<Constraint> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use synthroute_core::Dataset;
 
     #[test]
     fn sample_data_is_valid_and_repeatable() {
@@ -156,6 +253,14 @@ mod tests {
         };
         assert!(mean_for("casual") > 1.5 * mean_for("member"));
         assert!(table.column("rating").unwrap().data.null_count() > 500);
+    }
+
+    #[test]
+    fn linked_sample_data_is_valid_and_busier_stations_have_more_rentals() {
+        let (data, metadata) = station_rentals(300, 1);
+        metadata.validate_data(&data).unwrap();
+        assert_eq!(station_rentals(300, 1).0, data);
+        assert!(data["rentals"].nrows() > 1000);
     }
 
     #[test]

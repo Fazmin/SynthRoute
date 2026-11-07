@@ -7,8 +7,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use synthroute::{
-    ColumnMeta, Condition, Constraint, DistributionKind, GaussianCopulaConfig, Job, Metadata,
-    ModelConfig, RuleFinderOptions, SampleOptions, SynthError, Synthesizer, Table, find_rules,
+    ColumnMeta, Condition, Constraint, DistributionKind, GaussianCopulaConfig, HmaConfig, Job,
+    Metadata, ModelConfig, ModelKind, MultiSynthesizer, RuleFinderOptions, SampleOptions,
+    SynthError, Synthesizer, Table, find_rules, model_kind,
 };
 use synthroute_core::pii_radar::{ScanOptions, scan_against_metadata, scan_table};
 use synthroute_core::{Dataset, JobEvent};
@@ -75,9 +76,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Train a model on one table.
+    /// Train a model. One CSV trains a single-table model, and several linked CSVs
+    /// train a multi-table model.
     Fit {
-        input: PathBuf,
+        /// CSV files. Each file's name must match its table in the metadata.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
         #[arg(long, short)]
         metadata: PathBuf,
         /// Where to save the model.
@@ -89,7 +93,8 @@ enum Command {
         /// Default distribution for the Gaussian copula.
         #[arg(long, default_value = "beta")]
         distribution: String,
-        /// Rules as JSON: a list of rules, as written by `find-rules --output`.
+        /// Rules as JSON. For one table, a list of rules, as written by
+        /// `find-rules --output`. For several, an object of lists, by table.
         #[arg(long)]
         rules: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
@@ -99,9 +104,13 @@ enum Command {
     Sample {
         /// The saved model.
         model: PathBuf,
+        /// Rows to generate, for a single-table model.
         #[arg(long, short)]
-        rows: usize,
-        /// Where to write the CSV.
+        rows: Option<usize>,
+        /// Multiplies the row count of top-level tables, for a multi-table model.
+        #[arg(long, default_value_t = 1.0)]
+        scale: f64,
+        /// Where to write: a CSV for one table, or a folder for several.
         #[arg(long, short)]
         output: PathBuf,
         /// Fix a column to a value, as column=value. Can be repeated.
@@ -224,7 +233,7 @@ fn run(command: Command, job: &Job) -> CliResult<()> {
             json,
         } => find_rules_command(&input, &metadata, output.as_deref(), json),
         Command::Fit {
-            input,
+            inputs,
             metadata,
             output,
             config,
@@ -232,7 +241,7 @@ fn run(command: Command, job: &Job) -> CliResult<()> {
             rules,
             seed,
         } => fit(
-            &input,
+            &inputs,
             &metadata,
             &output,
             config.as_deref(),
@@ -244,23 +253,29 @@ fn run(command: Command, job: &Job) -> CliResult<()> {
         Command::Sample {
             model,
             rows,
+            scale,
             output,
             conditions,
             seed,
             batch_size,
             max_tries,
-        } => sample(
-            &model,
-            rows,
-            &output,
-            &conditions,
-            SampleOptions {
-                seed,
-                batch_size,
-                max_tries_per_batch: max_tries,
-            },
-            job,
-        ),
+        } => match model_kind(&model)? {
+            ModelKind::MultiTable => sample_multi(&model, scale, &output, seed, job),
+            _ => sample(
+                &model,
+                rows.ok_or_else(|| {
+                    SynthError::Config("say how many rows with --rows".to_string())
+                })?,
+                &output,
+                &conditions,
+                SampleOptions {
+                    seed,
+                    batch_size,
+                    max_tries_per_batch: max_tries,
+                },
+                job,
+            ),
+        },
         Command::Evaluate {
             real,
             synthetic,
@@ -402,9 +417,13 @@ fn find_rules_command(
     Ok(())
 }
 
+fn read_text(path: &Path) -> CliResult<String> {
+    std::fs::read_to_string(path).map_err(|e| SynthError::io(path.display().to_string(), e))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fit(
-    input: &Path,
+    inputs: &[PathBuf],
     metadata_path: &Path,
     output: &Path,
     config_path: Option<&Path>,
@@ -414,12 +433,25 @@ fn fit(
     job: &Job,
 ) -> CliResult<()> {
     let metadata = Metadata::load(metadata_path)?;
+    if metadata.tables.len() > 1 {
+        return fit_multi(
+            inputs,
+            &metadata,
+            output,
+            config_path,
+            rules_path,
+            seed,
+            job,
+        );
+    }
+    let [input] = inputs else {
+        return Err(SynthError::Config(format!(
+            "the metadata has one table, but {} files were given",
+            inputs.len()
+        )));
+    };
     let config = match config_path {
-        Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| SynthError::io(path.display().to_string(), e))?;
-            serde_json::from_str::<ModelConfig>(&text)?
-        }
+        Some(path) => serde_json::from_str::<ModelConfig>(&read_text(path)?)?,
         None => ModelConfig::GaussianCopula(GaussianCopulaConfig {
             default_distribution: DistributionKind::parse(distribution)?,
             ..GaussianCopulaConfig::default()
@@ -427,9 +459,7 @@ fn fit(
     };
     let mut synthesizer = Synthesizer::new(&metadata, config)?.with_seed(seed);
     if let Some(path) = rules_path {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| SynthError::io(path.display().to_string(), e))?;
-        synthesizer.set_constraints(serde_json::from_str(&text)?);
+        synthesizer.set_constraints(serde_json::from_str(&read_text(path)?)?);
     }
     let table = Table::read_csv(input)?;
     synthesizer.fit(&table, job)?;
@@ -439,9 +469,61 @@ fn fit(
         table.nrows(),
         output.display()
     );
+    println!("{MODEL_FILE_NOTE}");
+    Ok(())
+}
+
+/// Printed after training, so nobody treats a model file as harmless.
+const MODEL_FILE_NOTE: &str = "Model files can contain values from your data, such as categories and ranges, and aren't encrypted.";
+
+fn fit_multi(
+    inputs: &[PathBuf],
+    metadata: &Metadata,
+    output: &Path,
+    config_path: Option<&Path>,
+    rules_path: Option<&Path>,
+    seed: u64,
+    job: &Job,
+) -> CliResult<()> {
+    let config = match config_path {
+        Some(path) => serde_json::from_str::<HmaConfig>(&read_text(path)?)?,
+        None => HmaConfig::default(),
+    };
+    let mut data = Dataset::new();
+    for input in inputs {
+        data.insert(table_name(input), Table::read_csv(input)?);
+    }
+    let mut synthesizer = MultiSynthesizer::new(metadata, config)?.with_seed(seed);
+    if let Some(path) = rules_path {
+        let rules: BTreeMap<String, Vec<Constraint>> = serde_json::from_str(&read_text(path)?)?;
+        for (table, table_rules) in rules {
+            synthesizer.set_constraints(&table, table_rules)?;
+        }
+    }
+    synthesizer.fit(&data, job)?;
+    synthesizer.save(output)?;
+    let rows: usize = data.values().map(Table::nrows).sum();
     println!(
-        "Model files can contain values from your data, such as categories and ranges, and aren't encrypted."
+        "Trained on {} tables and {rows} rows. Saved the model to {}.",
+        data.len(),
+        output.display()
     );
+    println!("{MODEL_FILE_NOTE}");
+    Ok(())
+}
+
+fn sample_multi(model: &Path, scale: f64, output: &Path, seed: u64, job: &Job) -> CliResult<()> {
+    let synthesizer = MultiSynthesizer::load(model)?;
+    let data = synthesizer.sample_scale(scale, seed, job)?;
+    std::fs::create_dir_all(output).map_err(|e| SynthError::io(output.display().to_string(), e))?;
+    let metadata = synthesizer.metadata();
+    for (name, table) in &data {
+        table.write_csv(
+            output.join(format!("{name}.csv")),
+            Some(metadata.table(name)?),
+        )?;
+        println!("Wrote {} rows to {name}.csv.", table.nrows());
+    }
     Ok(())
 }
 

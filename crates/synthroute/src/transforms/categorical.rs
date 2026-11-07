@@ -127,6 +127,11 @@ impl UniformEncoder {
         Self { upper }
     }
 
+    /// Each interval's upper end, in order. The last is 1.
+    pub fn upper_ends(&self) -> &[f64] {
+        &self.upper
+    }
+
     /// The interval for a category.
     pub fn interval(&self, position: usize) -> (f64, f64) {
         let low = if position == 0 {

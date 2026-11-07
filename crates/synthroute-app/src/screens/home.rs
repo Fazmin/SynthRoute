@@ -20,14 +20,25 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
         }
         muted(ui, "Fictional bike rentals, ready to run.");
     });
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!app.is_busy(), egui::Button::new("Try linked tables"))
+            .clicked()
+        {
+            app.add_linked_sample_data();
+        }
+        muted(ui, "Fictional stations and their rentals.");
+    });
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut app.new_project_name)
-                .hint_text("Project name")
-                .desired_width(240.0),
-        );
-        if ui.button("New project").clicked() {
+        crate::widgets::labeled(ui, "New project", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.new_project_name)
+                    .hint_text("Name")
+                    .desired_width(240.0),
+            )
+        });
+        if ui.button("Create project").clicked() {
             let name = std::mem::take(&mut app.new_project_name);
             if let Err(error) = app.create_project(&name) {
                 app.notify(Tone::Bad, error.to_string());

@@ -4,15 +4,14 @@
 use std::path::{Path, PathBuf};
 
 use egui::{CentralPanel, Context, Frame, Margin, Panel, RichText, ThemePreference, Ui};
-use synthroute::{
-    Constraint, Metadata, Result, SynthError, Synthesizer, Table, split::train_holdout,
-};
+use synthroute::{Constraint, Metadata, Result, SynthError, Table, split::train_holdout};
 use synthroute_store::{ProjectRow, RunRow, RunStatus, Store};
 
 use crate::jobs::{JobOutput, RunningJob, describe_seconds, output_summary};
 use crate::screens;
 use crate::state::{
-    LoadedTable, Project, SavedProject, Screen, SuggestionRow, TrainedModel, profile,
+    LoadedTable, ModelHandle, Project, SavedProject, Screen, SuggestionRow, TrainSettings,
+    TrainedModel, profile,
 };
 use crate::theme::{self, Palette, size};
 use crate::widgets::{self, StationState, Tone};
@@ -81,6 +80,8 @@ pub struct Notice {
 
 /// Rows in the built-in sample data.
 const SAMPLE_ROWS: usize = 5000;
+/// Parent rows in the built-in linked sample data.
+const SAMPLE_STATIONS: usize = 300;
 
 /// The whole app.
 pub struct SynthRouteApp {
@@ -290,12 +291,11 @@ impl SynthRouteApp {
             }
         }
         project.check_schema();
-        if let (Some(path), Some(table_name)) = (saved.model_path, saved.model_table) {
-            restore_model(&mut project, &path, &table_name);
+        project.settle_model_choice();
+        if let Some(path) = saved.model_path {
+            restore_model(&mut project, &path);
         }
-        if let Some(path) = saved.synthetic_path {
-            restore_synthetic(&mut project, &path);
-        }
+        restore_synthetic(&mut project, &saved.synthetic_paths);
         let notes = project.open_notes.join(" ");
         self.project = Some(project);
         self.screen = Screen::Data;
@@ -408,6 +408,22 @@ impl SynthRouteApp {
         }
     }
 
+    /// Adds the fictional linked sample tables to the project.
+    pub fn add_linked_sample_data(&mut self) {
+        if self.project.is_none()
+            && let Err(error) = self.create_project("Linked bike stations sample")
+        {
+            self.notify(Tone::Bad, error.to_string());
+            return;
+        }
+        let Some(project) = &self.project else { return };
+        let folder = work::project_folder(&self.data_folder, project.id);
+        match work::write_linked_sample_data(&folder, SAMPLE_STATIONS) {
+            Ok(paths) => self.add_files(paths),
+            Err(error) => self.notify(Tone::Bad, error.to_string()),
+        }
+    }
+
     /// Looks for rules in the active table.
     pub fn find_rules(&mut self) {
         let Some(project) = &self.project else { return };
@@ -423,7 +439,10 @@ impl SynthRouteApp {
             "Looking for rules",
             "rules",
             self.repaint_handle(),
-            move |job| work::suggest_rules(&table, &meta, seed, job).map(JobOutput::RulesFound),
+            move |job| {
+                work::suggest_rules(&table, &meta, seed, job)
+                    .map(|found| JobOutput::RulesFound { table: name, found })
+            },
         );
         self.begin(job, "{}");
     }
@@ -434,37 +453,34 @@ impl SynthRouteApp {
         if !project.has_data() {
             return Some("Add a table first.".to_string());
         }
-        if let Some(problem) = &project.schema_problem {
-            return Some(format!("Fix the schema first: {problem}"));
-        }
-        if !project.is_single_table() {
-            return Some("This project has several tables. Training on several linked tables isn't available yet: remove the extra tables to train on one.".to_string());
-        }
-        None
+        project
+            .schema_problem
+            .as_ref()
+            .map(|problem| format!("Fix the schema first: {problem}"))
     }
 
-    /// Trains a model on the active table.
+    /// Trains the chosen model.
     pub fn train(&mut self) {
         if let Some(blocker) = self.training_blocker() {
             self.notify(Tone::Warn, blocker);
             return;
         }
-        let Some(project) = &self.project else { return };
+        let Some(project) = &mut self.project else {
+            return;
+        };
+        project.settle_model_choice();
         let Some(name) = project.active_table_name() else {
             return;
         };
-        let Some(loaded) = project.tables.get(&name) else {
-            return;
-        };
-        let table = loaded.table.clone();
+        let data = project.dataset();
         let metadata = project.metadata.clone();
         let rules = project.rules.clone();
         let settings = project.train.clone();
         let params = serde_json::to_string(&settings).unwrap_or_default();
-        let path = work::project_folder(&self.data_folder, project.id).join(format!("{name}.srm"));
-        let title = format!("Training {}", settings.model_config().name());
+        let path = work::project_folder(&self.data_folder, project.id).join("model.srm");
+        let title = format!("Training {}", settings.model.title());
         let job = RunningJob::spawn(title, "train", self.repaint_handle(), move |job| {
-            work::train_model(&name, &table, &metadata, &rules, &settings, &path, job)
+            work::train_model(&name, &data, &metadata, &rules, &settings, &path, job)
                 .map(JobOutput::Trained)
         });
         self.begin(job, &params);
@@ -477,13 +493,15 @@ impl SynthRouteApp {
             self.notify(Tone::Warn, "Train a model first.");
             return;
         };
-        let synthesizer = std::sync::Arc::clone(&model.synthesizer);
+        let handle = model.handle.clone();
         let settings = project.generate.clone();
         let params = serde_json::to_string(&settings).unwrap_or_default();
-        let title = format!("Generating {} rows", settings.rows);
-        let job = RunningJob::spawn(title, "generate", self.repaint_handle(), move |job| {
-            work::generate_rows(&synthesizer, &settings, job).map(JobOutput::Generated)
-        });
+        let job = RunningJob::spawn(
+            "Generating rows",
+            "generate",
+            self.repaint_handle(),
+            move |job| work::generate_rows(&handle, &settings, job).map(JobOutput::Generated),
+        );
         self.begin(job, &params);
     }
 
@@ -508,33 +526,35 @@ impl SynthRouteApp {
             self.notify(Tone::Warn, blocker);
             return;
         }
-        let Some(project) = &self.project else { return };
+        let Some(project) = &mut self.project else {
+            return;
+        };
+        project.settle_model_choice();
         let Some(name) = project.active_table_name() else {
             return;
         };
-        let Some(loaded) = project.tables.get(&name) else {
-            return;
-        };
-        let table = loaded.table.clone();
+        let data = project.dataset();
         let mut metadata = project.metadata.clone();
-        let findings = project.findings.get(&name).cloned().unwrap_or_default();
+        let findings = project.findings.clone();
         let rules = project.rules.clone();
         let train = project.train.clone();
         let mut generate = project.generate.clone();
-        let path = work::project_folder(&self.data_folder, project.id).join(format!("{name}.srm"));
+        let path = work::project_folder(&self.data_folder, project.id).join("model.srm");
         let params = serde_json::to_string(&train).unwrap_or_default();
         let job = RunningJob::spawn(
             "Quick start",
             "quick_start",
             self.repaint_handle(),
             move |job| {
-                for finding in &findings {
-                    work::apply_finding(&mut metadata, &name, finding)?;
+                for (table, table_findings) in &findings {
+                    for finding in table_findings {
+                        work::apply_finding(&mut metadata, table, finding)?;
+                    }
                 }
-                let model =
-                    work::train_model(&name, &table, &metadata, &rules, &train, &path, job)?;
-                generate.rows = model.train.nrows();
-                let synthetic = work::generate_rows(&model.synthesizer, &generate, job)?;
+                let model = work::train_model(&name, &data, &metadata, &rules, &train, &path, job)?;
+                generate.rows = model.train_rows();
+                generate.scale = 1.0;
+                let synthetic = work::generate_rows(&model.handle, &generate, job)?;
                 let scores = work::score(&model, &synthetic, job)?;
                 Ok(JobOutput::QuickStart {
                     metadata,
@@ -585,9 +605,11 @@ impl SynthRouteApp {
     }
 
     fn apply_output(&mut self, output: JobOutput) {
+        let data_folder = self.data_folder.clone();
         let Some(project) = &mut self.project else {
             return;
         };
+        let mut then_evaluate = false;
         match output {
             JobOutput::Loaded(files) => {
                 project.metadata = files.metadata;
@@ -597,19 +619,21 @@ impl SynthRouteApp {
                     project.tables.insert(name, table);
                 }
                 project.active_table = first;
+                project.settle_model_choice();
                 project.check_schema();
                 project.mark_changed();
                 self.notice = None;
             }
-            JobOutput::RulesFound(found) => {
+            JobOutput::RulesFound { table, found } => {
                 let count = found.len();
-                project.suggestions = found
-                    .into_iter()
-                    .map(|suggestion| SuggestionRow {
+                project.suggestions.retain(|row| row.table != table);
+                project
+                    .suggestions
+                    .extend(found.into_iter().map(|suggestion| SuggestionRow {
+                        table: table.clone(),
                         suggestion,
                         selected: true,
-                    })
-                    .collect();
+                    }));
                 if count == 0 {
                     self.notice = Some(Notice {
                         tone: Tone::Note,
@@ -619,35 +643,22 @@ impl SynthRouteApp {
                 }
             }
             JobOutput::Trained(model) => {
-                project.generate.rows = model.train.nrows();
+                project.generate.rows = model.train_rows();
+                project.generate.scale = 1.0;
                 project.model = Some(model);
                 project.model_is_stale = false;
                 project.synthetic = None;
-                project.synthetic_path = None;
+                project.synthetic_paths.clear();
                 project.scores = None;
                 self.notice = None;
             }
-            JobOutput::Generated(table) => {
-                let name = project
-                    .model
-                    .as_ref()
-                    .map_or_else(String::new, |m| m.synthesizer.table_name().to_string());
-                let path = work::project_folder(&self.data_folder, project.id)
-                    .join(format!("{name}-synthetic.csv"));
-                let meta = project.model.as_ref().map(|m| m.synthesizer.metadata());
-                let written = meta
-                    .as_ref()
-                    .ok_or(SynthError::NotFitted)
-                    .and_then(|metadata| metadata.only_table().map(|(_, meta)| meta.clone()))
-                    .and_then(|meta| table.write_csv(&path, Some(&meta)));
-                project.synthetic_path = written.is_ok().then_some(path);
-                project.synthetic = Some(table);
+            JobOutput::Generated(data) => {
+                keep_synthetic(project, &data_folder, data);
                 project.scores = None;
                 self.notice = None;
-                self.evaluate();
+                then_evaluate = true;
             }
             JobOutput::Scored(scores) => {
-                project.chart_column = scores.comparisons.first().map(|c| c.column.clone());
                 project.scores = Some(*scores);
                 self.notice = None;
             }
@@ -660,62 +671,62 @@ impl SynthRouteApp {
                 project.metadata = metadata;
                 project.findings.clear();
                 project.check_schema();
-                project.generate.rows = model.train.nrows();
-                let name = model.synthesizer.table_name().to_string();
-                let path = work::project_folder(&self.data_folder, project.id)
-                    .join(format!("{name}-synthetic.csv"));
-                let meta = model.synthesizer.metadata();
-                let written = meta
-                    .only_table()
-                    .map(|(_, meta)| meta.clone())
-                    .and_then(|meta| synthetic.write_csv(&path, Some(&meta)));
-                project.synthetic_path = written.is_ok().then_some(path);
+                project.generate.rows = model.train_rows();
+                project.generate.scale = 1.0;
                 project.model = Some(model);
                 project.model_is_stale = false;
-                project.synthetic = Some(synthetic);
-                project.chart_column = scores.comparisons.first().map(|c| c.column.clone());
+                keep_synthetic(project, &data_folder, synthetic);
                 project.scores = Some(*scores);
                 self.screen = Screen::Evaluate;
                 self.notice = None;
             }
         }
         self.save_project();
+        if then_evaluate {
+            self.evaluate();
+        }
     }
 
     // ---- Direct actions ----
 
-    /// Adds a rule, and warns that a model trained before it no longer matches.
+    /// Adds a rule to the active table. Any model trained before it no longer matches.
     pub fn add_rule(&mut self, rule: Constraint) {
         if let Some(project) = &mut self.project {
-            project.rules.push(rule);
+            let table = project.active_table_name().unwrap_or_default();
+            project.rules.entry(table).or_default().push(rule);
             project.mark_changed();
         }
         self.save_project();
     }
 
-    pub fn remove_rule(&mut self, index: usize) {
+    /// Removes one of a table's rules.
+    pub fn remove_rule(&mut self, table: &str, index: usize) {
         if let Some(project) = &mut self.project
-            && index < project.rules.len()
+            && let Some(rules) = project.rules.get_mut(table)
+            && index < rules.len()
         {
-            project.rules.remove(index);
+            rules.remove(index);
+            if rules.is_empty() {
+                project.rules.remove(table);
+            }
             project.mark_changed();
         }
         self.save_project();
     }
 
-    /// Adds every ticked suggestion as a rule.
+    /// Adds every ticked suggestion as a rule on its table.
     pub fn add_selected_suggestions(&mut self) {
         let Some(project) = &mut self.project else {
             return;
         };
-        let picked: Vec<Constraint> = project
-            .suggestions
-            .iter()
-            .filter(|row| row.selected)
-            .map(|row| row.suggestion.rule.clone())
-            .collect();
+        for row in project.suggestions.iter().filter(|row| row.selected) {
+            project
+                .rules
+                .entry(row.table.clone())
+                .or_default()
+                .push(row.suggestion.rule.clone());
+        }
         project.suggestions.retain(|row| !row.selected);
-        project.rules.extend(picked);
         project.mark_changed();
         self.save_project();
     }
@@ -732,6 +743,9 @@ impl SynthRouteApp {
             .relationships
             .retain(|r| r.parent_table_name != name && r.child_table_name != name);
         project.findings.remove(name);
+        project.rules.remove(name);
+        project.suggestions.retain(|row| row.table != name);
+        project.settle_model_choice();
         project.check_schema();
         project.mark_changed();
         self.save_project();
@@ -758,17 +772,29 @@ impl SynthRouteApp {
         }
     }
 
-    /// Writes generated rows to a CSV file.
-    pub fn export_synthetic(&self, path: &Path) -> Result<()> {
+    /// Writes one table's generated rows to a CSV file.
+    pub fn export_synthetic_table(&self, table: &str, path: &Path) -> Result<()> {
         let Some(project) = &self.project else {
             return Ok(());
         };
-        let (Some(table), Some(model)) = (&project.synthetic, &project.model) else {
+        let (Some(data), Some(model)) = (&project.synthetic, &project.model) else {
             return Ok(());
         };
-        let metadata = model.synthesizer.metadata();
-        let (_, meta) = metadata.only_table()?;
-        table.write_csv(path, Some(meta))
+        let generated = data
+            .get(table)
+            .ok_or_else(|| SynthError::UnknownTable(table.to_string()))?;
+        generated.write_csv(path, Some(model.handle.metadata().table(table)?))
+    }
+
+    /// Writes every table's generated rows to CSV files in a folder.
+    pub fn export_synthetic_folder(&self, folder: &Path) -> Result<()> {
+        let Some(project) = &self.project else {
+            return Ok(());
+        };
+        let (Some(data), Some(model)) = (&project.synthetic, &project.model) else {
+            return Ok(());
+        };
+        work::write_tables(data, &model.handle.metadata(), folder, "").map(|_| ())
     }
 
     /// Saves a copy of the trained model.
@@ -778,7 +804,7 @@ impl SynthRouteApp {
             .as_ref()
             .and_then(|project| project.model.as_ref())
         {
-            Some(model) => model.synthesizer.save(path),
+            Some(model) => work::save_model(&model.handle, path),
             None => Ok(()),
         }
     }
@@ -795,10 +821,10 @@ impl SynthRouteApp {
         let report = serde_json::json!({
             "quality": scores.quality,
             "diagnostic": scores.diagnostic,
-            "privacy_audit": scores.audit,
+            "privacy_audits": scores.audits,
             "hints": scores.hints,
             "column_comparisons": scores.comparisons,
-            "pair_grid": scores.pairs,
+            "pair_grids": scores.pairs,
         });
         std::fs::write(path, serde_json::to_string_pretty(&report)?)
             .map_err(|e| SynthError::io(path.display().to_string(), e))
@@ -860,7 +886,7 @@ impl SynthRouteApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .show(ui, |ui| {
-                        ui.set_max_width(1040.0);
+                        ui.set_max_width(ui.available_width().min(1040.0));
                         match self.screen {
                             Screen::Home => screens::home::show(self, ui),
                             Screen::Data => screens::data::show(self, ui),
@@ -990,7 +1016,7 @@ impl SynthRouteApp {
                 if project.has_data() {
                     let rows: usize = project.tables.values().map(|t| t.table.nrows()).sum();
                     (
-                        format!("{} table(s), {rows} rows", project.tables.len()),
+                        format!("{}, {rows} rows", table_count(project.tables.len())),
                         StationState::Done,
                     )
                 } else {
@@ -1012,7 +1038,7 @@ impl SynthRouteApp {
                 }
             }
             Screen::Rules => {
-                let count = project.rules.len();
+                let count = project.rule_count();
                 if !project.has_data() {
                     ("Optional".to_string(), StationState::Ahead)
                 } else if count > 0 {
@@ -1023,16 +1049,19 @@ impl SynthRouteApp {
             }
             Screen::Train => match (&project.model, project.model_is_stale) {
                 (Some(_), true) => ("Out of date".to_string(), StationState::Stale),
-                (Some(model), false) => (
-                    model.synthesizer.parameters().name().to_string(),
-                    StationState::Done,
-                ),
+                (Some(model), false) => (model.handle.name().to_string(), StationState::Done),
                 (None, _) => ("Not trained".to_string(), StationState::Ahead),
             },
-            Screen::Generate => match &project.synthetic {
-                Some(table) => (format!("{} rows", table.nrows()), StationState::Done),
-                None => ("Nothing yet".to_string(), StationState::Ahead),
-            },
+            Screen::Generate => {
+                if project.synthetic.is_some() {
+                    (
+                        format!("{} rows", project.synthetic_rows()),
+                        StationState::Done,
+                    )
+                } else {
+                    ("Nothing yet".to_string(), StationState::Ahead)
+                }
+            }
             Screen::Evaluate => match &project.scores {
                 Some(scores) => (
                     format!("Quality {:.0}%", scores.quality.overall * 100.0),
@@ -1123,24 +1152,14 @@ fn project_name_from(paths: &[PathBuf]) -> String {
 }
 
 /// Reloads a saved model. On any problem, the project opens without it and says why.
-fn restore_model(project: &mut Project, path: &Path, table_name: &str) {
-    let Some(loaded) = project.tables.get(table_name) else {
-        return;
-    };
-    match Synthesizer::load(path) {
-        Ok(synthesizer) => {
-            let (train, holdout) = split_for(loaded, &project.train);
+fn restore_model(project: &mut Project, path: &Path) {
+    match work::load_model(path) {
+        Ok(handle) => {
+            let (train, holdout) = split_for(project, &handle);
             // A model is current only if it trained on exactly these rows.
-            let metadata = synthesizer.metadata();
-            let current = metadata
-                .only_table()
-                .and_then(|(_, meta)| train.conform(meta))
-                .is_ok_and(|rows| {
-                    synthesizer.data_fingerprint() == Some(rows.fingerprint().as_str())
-                });
-            project.model_is_stale = !current;
+            project.model_is_stale = !work::model_matches_data(&handle, &train);
             project.model = Some(TrainedModel {
-                synthesizer: std::sync::Arc::new(synthesizer),
+                handle,
                 path: path.to_path_buf(),
                 train,
                 holdout,
@@ -1154,34 +1173,60 @@ fn restore_model(project: &mut Project, path: &Path, table_name: &str) {
 
 /// Splits rows the way training did, from its saved settings and seed.
 fn split_for(
-    loaded: &LoadedTable,
-    settings: &crate::state::TrainSettings,
-) -> (Table, Option<Table>) {
-    if settings.holdout_share > 0.0 {
-        let (train, holdout) = train_holdout(&loaded.table, settings.holdout_share, settings.seed);
-        (train, (holdout.nrows() > 0).then_some(holdout))
-    } else {
-        (loaded.table.clone(), None)
+    project: &Project,
+    handle: &ModelHandle,
+) -> (synthroute::Dataset, Option<synthroute::Dataset>) {
+    let data = project.dataset();
+    let settings: &TrainSettings = &project.train;
+    if let ModelHandle::Single(model) = handle
+        && settings.holdout_share > 0.0
+        && let Some(table) = data.get(model.table_name())
+    {
+        let name = model.table_name().to_string();
+        let (train, holdout) = train_holdout(table, settings.holdout_share, settings.seed);
+        let one =
+            |rows: Table| -> synthroute::Dataset { [(name.clone(), rows)].into_iter().collect() };
+        let holdout = (holdout.nrows() > 0).then(|| one(holdout));
+        return (one(train), holdout);
     }
+    (data, None)
 }
 
 /// Reloads saved generated rows, if the model that made them is still here.
-fn restore_synthetic(project: &mut Project, path: &Path) {
+fn restore_synthetic(project: &mut Project, paths: &std::collections::BTreeMap<String, PathBuf>) {
     let Some(model) = &project.model else { return };
-    let metadata = model.synthesizer.metadata();
-    let conformed = metadata
-        .only_table()
-        .and_then(|(_, meta)| Table::read_csv(path).and_then(|table| table.conform(meta)));
-    match conformed {
-        Ok(table) => {
-            project.synthetic = Some(table);
-            project.synthetic_path = Some(path.to_path_buf());
-        }
-        Err(_) => project.open_notes.push(format!(
-            "Can't find the generated rows at {}. Generate them again.",
-            path.display()
-        )),
+    if paths.is_empty() {
+        return;
     }
+    let metadata = model.handle.metadata();
+    let loaded: Result<synthroute::Dataset> = paths
+        .iter()
+        .map(|(name, path)| {
+            let table = Table::read_csv(path)?.conform(metadata.table(name)?)?;
+            Ok((name.clone(), table))
+        })
+        .collect();
+    match loaded {
+        Ok(data) => {
+            project.synthetic = Some(data);
+            project.synthetic_paths = paths.clone();
+        }
+        Err(_) => project
+            .open_notes
+            .push("Can't find the generated rows. Generate them again.".to_string()),
+    }
+}
+
+/// Holds generated rows, and writes them to the project's folder so they survive a
+/// restart. If writing fails, the rows are still shown, and just won't be reopened.
+fn keep_synthetic(project: &mut Project, data_folder: &Path, data: synthroute::Dataset) {
+    let Some(metadata) = project.model.as_ref().map(|model| model.handle.metadata()) else {
+        return;
+    };
+    let folder = work::project_folder(data_folder, project.id);
+    project.synthetic_paths =
+        work::write_tables(&data, &metadata, &folder, "-synthetic").unwrap_or_default();
+    project.synthetic = Some(data);
 }
 
 impl eframe::App for SynthRouteApp {
@@ -1191,5 +1236,14 @@ impl eframe::App for SynthRouteApp {
 
     fn on_exit(&mut self) {
         self.save_project();
+    }
+}
+
+/// "1 table" or "3 tables".
+pub(crate) fn table_count(tables: usize) -> String {
+    if tables == 1 {
+        "1 table".to_string()
+    } else {
+        format!("{tables} tables")
     }
 }

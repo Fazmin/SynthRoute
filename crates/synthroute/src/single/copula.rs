@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use synthroute_core::{Job, Result, SynthError, SynthRng};
-use synthroute_stats::{Copula, DistributionKind, Fixed, Marginal, MarginalSpec};
+use synthroute_stats::{Copula, DistributionKind, Fixed, Marginal, MarginalSpec, Square};
 
 use crate::processor::{Encoded, EncodedColumn, EncodedCondition, EncodedKind};
 use crate::single::config::GaussianCopulaConfig;
@@ -71,93 +71,58 @@ impl CopulaModel {
         seed: u64,
         job: &Job,
     ) -> Result<Self> {
-        let orders = association_orders(encoded);
-        let mut slots = Vec::with_capacity(encoded.columns.len());
-        let mut values: Vec<Vec<f64>> = Vec::new();
-        let mut specs: Vec<MarginalSpec> = Vec::new();
-        for (position, column) in encoded.columns.iter().enumerate() {
-            let name = column.name.clone();
-            let EncodedKind::Discrete { shares, .. } = &column.kind else {
-                let kind = config
-                    .numerical_distributions
-                    .get(&name)
-                    .copied()
-                    .unwrap_or(config.default_distribution);
-                slots.push(Slot::Continuous {
-                    name,
-                    index: values.len(),
-                });
-                values.push(column.values.clone());
-                specs.push(MarginalSpec::Fit(kind));
-                continue;
-            };
-            let encoding = config
-                .category_encodings
-                .get(&name)
-                .copied()
-                .unwrap_or(CategoryEncoding::Uniform);
-            match encoding {
-                CategoryEncoding::Uniform => {
-                    let order = orders[position].clone();
-                    let ranked: Vec<f64> = order.iter().map(|&category| shares[category]).collect();
-                    let encoder = UniformEncoder::from_shares(&ranked);
-                    let mut rank_of = vec![0; shares.len()];
-                    for (rank, &category) in order.iter().enumerate() {
-                        rank_of[category] = rank;
-                    }
-                    let mut rng = SynthRng::keyed_path(seed, "copula-encode", &[position as u64]);
-                    let encoded_values = column
-                        .values
-                        .iter()
-                        .map(|value| encoder.encode(rank_of[value.round() as usize], &mut rng))
-                        .collect();
-                    slots.push(Slot::Uniform {
-                        name,
-                        index: values.len(),
-                        encoder,
-                        kind: column.kind.clone(),
-                        order,
-                    });
-                    values.push(encoded_values);
-                    specs.push(MarginalSpec::Known(Marginal::Uniform {
-                        low: 0.0,
-                        high: 1.0,
-                    }));
-                }
-                CategoryEncoding::Label => {
-                    slots.push(Slot::Label {
-                        name,
-                        index: values.len(),
-                        kind: column.kind.clone(),
-                        categories: shares.len(),
-                    });
-                    values.push(column.values.clone());
-                    specs.push(MarginalSpec::Fit(DistributionKind::GaussianKde));
-                }
-                CategoryEncoding::OneHot => {
-                    slots.push(Slot::OneHot {
-                        name,
-                        first: values.len(),
-                        kind: column.kind.clone(),
-                        categories: shares.len(),
-                    });
-                    for category in 0..shares.len() {
-                        values.push(
-                            column
-                                .values
-                                .iter()
-                                .map(|value| {
-                                    f64::from(u8::from(value.round() as usize == category))
-                                })
-                                .collect(),
-                        );
-                        specs.push(MarginalSpec::Fit(DistributionKind::Norm));
-                    }
-                }
-            }
-        }
+        Self::fit_with_own_columns(encoded, config, seed, job, encoded.columns.len())
+    }
+
+    /// Like [`CopulaModel::fit`], for a table whose first `own_columns` columns are its
+    /// real ones, and the rest are parameters derived from them. Categories are ordered
+    /// by real columns only. A derived column can depend on a category's arbitrary
+    /// starting position, and ordering by it would scramble the category.
+    pub fn fit_with_own_columns(
+        encoded: &Encoded,
+        config: &GaussianCopulaConfig,
+        seed: u64,
+        job: &Job,
+        own_columns: usize,
+    ) -> Result<Self> {
+        let (slots, specs) = build_slots(encoded, config, own_columns);
+        let values = slot_values(&slots, encoded, seed)?;
         let copula = Copula::fit_specs(&values, &specs, job)?;
         Ok(Self { slots, copula })
+    }
+
+    /// The fitted copula's size: its number of numeric columns.
+    pub fn width(&self) -> usize {
+        self.copula.marginals().len()
+    }
+
+    /// The fitted correlation across all numeric columns.
+    pub fn correlation(&self) -> &Square {
+        self.copula.correlation()
+    }
+
+    /// Each row's standard normal scores, column by column. A category's score is drawn
+    /// within its interval, given the rest of its row, so scores keep the model's links.
+    pub fn normal_scores(&self, encoded: &Encoded, seed: u64) -> Result<Vec<Vec<f64>>> {
+        let values = slot_values(&self.slots, encoded, seed)?;
+        let mut upper_ends: Vec<Option<&[f64]>> = vec![None; values.len()];
+        for slot in &self.slots {
+            if let Slot::Uniform { index, encoder, .. } = slot {
+                upper_ends[*index] = Some(encoder.upper_ends());
+            }
+        }
+        self.copula
+            .scores_within_intervals(&values, &upper_ends, seed)
+    }
+
+    /// Turns standard normal scores back into encoded columns.
+    pub fn decode_normal_scores(&self, scores: &[Vec<f64>], rows: usize) -> Encoded {
+        let values: Vec<Vec<f64>> = scores
+            .iter()
+            .zip(self.copula.marginals())
+            .map(|(column, marginal)| column.iter().map(|z| marginal.from_normal(*z)).collect())
+            .collect();
+        self.decode_values(&values, rows)
     }
 
     /// Draws rows, with any fixed values. Conditions this encoding can't express
@@ -171,6 +136,11 @@ impl CopulaModel {
     ) -> Result<Encoded> {
         let fixed = self.fixed_values(conditions)?;
         let drawn = self.copula.sample_fixed(rows, &fixed, seed, job)?;
+        Ok(self.decode_values(&drawn, rows))
+    }
+
+    /// Turns values on the copula's own columns into encoded columns.
+    fn decode_values(&self, drawn: &[Vec<f64>], rows: usize) -> Encoded {
         let mut columns = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
             columns.push(match slot {
@@ -224,7 +194,7 @@ impl CopulaModel {
                 },
             });
         }
-        Ok(Encoded { columns, rows })
+        Encoded { columns, rows }
     }
 
     fn fixed_values(
@@ -317,6 +287,114 @@ impl CopulaModel {
     }
 }
 
+/// Decides how each encoded column is represented, and its marginal.
+fn build_slots(
+    encoded: &Encoded,
+    config: &GaussianCopulaConfig,
+    own_columns: usize,
+) -> (Vec<Slot>, Vec<MarginalSpec>) {
+    let orders = association_orders(encoded, own_columns);
+    let mut slots = Vec::with_capacity(encoded.columns.len());
+    let mut specs = Vec::new();
+    for (position, column) in encoded.columns.iter().enumerate() {
+        let name = column.name.clone();
+        let EncodedKind::Discrete { shares, .. } = &column.kind else {
+            let kind = config
+                .numerical_distributions
+                .get(&name)
+                .copied()
+                .unwrap_or(config.default_distribution);
+            slots.push(Slot::Continuous {
+                name,
+                index: specs.len(),
+            });
+            specs.push(MarginalSpec::Fit(kind));
+            continue;
+        };
+        let encoding = config
+            .category_encodings
+            .get(&name)
+            .copied()
+            .unwrap_or(CategoryEncoding::Uniform);
+        match encoding {
+            CategoryEncoding::Uniform => {
+                let order = orders[position].clone();
+                let ranked: Vec<f64> = order.iter().map(|&category| shares[category]).collect();
+                slots.push(Slot::Uniform {
+                    name,
+                    index: specs.len(),
+                    encoder: UniformEncoder::from_shares(&ranked),
+                    kind: column.kind.clone(),
+                    order,
+                });
+                specs.push(MarginalSpec::Intervals(ranked));
+            }
+            CategoryEncoding::Label => {
+                slots.push(Slot::Label {
+                    name,
+                    index: specs.len(),
+                    kind: column.kind.clone(),
+                    categories: shares.len(),
+                });
+                specs.push(MarginalSpec::Fit(DistributionKind::GaussianKde));
+            }
+            CategoryEncoding::OneHot => {
+                slots.push(Slot::OneHot {
+                    name,
+                    first: specs.len(),
+                    kind: column.kind.clone(),
+                    categories: shares.len(),
+                });
+                specs.extend((0..shares.len()).map(|_| MarginalSpec::Fit(DistributionKind::Norm)));
+            }
+        }
+    }
+    (slots, specs)
+}
+
+/// Each slot's values, as the copula's columns. Encoded columns must be in the same
+/// order as when the slots were built.
+fn slot_values(slots: &[Slot], encoded: &Encoded, seed: u64) -> Result<Vec<Vec<f64>>> {
+    let mut values = Vec::new();
+    for (position, slot) in slots.iter().enumerate() {
+        let column = encoded.columns.get(position).ok_or_else(|| {
+            SynthError::Data(format!(
+                "column '{}' is missing from the data",
+                slot_name(slot)
+            ))
+        })?;
+        match slot {
+            Slot::Continuous { .. } | Slot::Label { .. } => values.push(column.values.clone()),
+            Slot::Uniform { encoder, order, .. } => {
+                let mut rank_of = vec![0; order.len()];
+                for (rank, &category) in order.iter().enumerate() {
+                    rank_of[category] = rank;
+                }
+                let mut rng = SynthRng::keyed_path(seed, "copula-encode", &[position as u64]);
+                values.push(
+                    column
+                        .values
+                        .iter()
+                        .map(|value| encoder.encode(rank_of[value.round() as usize], &mut rng))
+                        .collect(),
+                );
+            }
+            Slot::OneHot { categories, .. } => {
+                for category in 0..*categories {
+                    values.push(
+                        column
+                            .values
+                            .iter()
+                            .map(|value| f64::from(u8::from(value.round() as usize == category)))
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(values)
+}
+
 /// How many passes [`association_orders`] makes. A second pass lets category columns
 /// respond to each other's new orders.
 const ORDERING_PASSES: usize = 2;
@@ -328,7 +406,7 @@ const MIN_ASSOCIATION: f64 = 0.01;
 /// only express a monotonic link, so intervals are ordered by the mean of whichever
 /// other column the category explains best. A column with no clear link keeps its
 /// frequency order, and a column with a meaningful order keeps it (decision D-019).
-fn association_orders(encoded: &Encoded) -> Vec<Vec<usize>> {
+fn association_orders(encoded: &Encoded, own_columns: usize) -> Vec<Vec<usize>> {
     let mut orders: Vec<Vec<usize>> = encoded
         .columns
         .iter()
@@ -349,13 +427,14 @@ fn association_orders(encoded: &Encoded) -> Vec<Vec<usize>> {
             let EncodedKind::Discrete { shares, ordered } = &column.kind else {
                 continue;
             };
-            // Two categories are monotonic in either order.
-            if *ordered || shares.len() < 3 {
+            // Two categories are monotonic in either order. Only real columns get reordered.
+            if *ordered || shares.len() < 3 || position >= own_columns {
                 continue;
             }
             let best = scores
                 .iter()
                 .enumerate()
+                .take(own_columns)
                 .filter(|(other, _)| *other != position)
                 .filter_map(|(_, other_scores)| {
                     category_means(&column.values, other_scores, shares.len())
@@ -455,9 +534,10 @@ mod tests {
         }
     }
 
-    fn encoded(columns: Vec<EncodedColumn>) -> Encoded {
+    fn orders_of(columns: Vec<EncodedColumn>) -> Vec<Vec<usize>> {
         let rows = columns[0].values.len();
-        Encoded { columns, rows }
+        let own = columns.len();
+        association_orders(&Encoded { columns, rows }, own)
     }
 
     #[test]
@@ -465,29 +545,29 @@ mod tests {
         // Positions run 0, 1, 2, but the linked number has means 20, 30, 10.
         let categories = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0];
         let linked = vec![20.0, 20.0, 20.0, 30.0, 30.0, 10.0, 10.0];
-        let orders = association_orders(&encoded(vec![
+        let orders = orders_of(vec![
             discrete("c", categories, 3, false),
             continuous("x", linked),
-        ]));
+        ]);
         assert_eq!(orders[0], vec![2, 0, 1]);
     }
 
     #[test]
     fn a_declared_order_is_kept() {
-        let orders = association_orders(&encoded(vec![
+        let orders = orders_of(vec![
             discrete("c", vec![0.0, 1.0, 2.0], 3, true),
             continuous("x", vec![3.0, 2.0, 1.0]),
-        ]));
+        ]);
         assert_eq!(orders[0], vec![0, 1, 2]);
     }
 
     #[test]
     fn with_no_link_the_frequency_order_is_kept() {
         // The number takes the same values in each category, so nothing is explained.
-        let orders = association_orders(&encoded(vec![
+        let orders = orders_of(vec![
             discrete("c", vec![0.0, 0.0, 1.0, 1.0, 2.0, 2.0], 3, false),
             continuous("x", vec![1.0, 2.0, 1.0, 2.0, 1.0, 2.0]),
-        ]));
+        ]);
         assert_eq!(orders[0], vec![0, 1, 2]);
     }
 
@@ -496,10 +576,7 @@ mod tests {
         // Each value of a goes with one value of b, in a scrambled way: (1,0) (2,1) (0,2).
         let a = vec![1.0, 1.0, 2.0, 2.0, 0.0, 0.0];
         let b = vec![0.0, 0.0, 1.0, 1.0, 2.0, 2.0];
-        let orders = association_orders(&encoded(vec![
-            discrete("a", a, 3, false),
-            discrete("b", b, 3, false),
-        ]));
+        let orders = orders_of(vec![discrete("a", a, 3, false), discrete("b", b, 3, false)]);
         let rank = |order: &[usize], category: usize| order.iter().position(|c| *c == category);
         // Running through b's order must run through a's matched values in one direction.
         let matched = [1usize, 2, 0];
@@ -513,11 +590,28 @@ mod tests {
     }
 
     #[test]
+    fn derived_columns_are_never_used_for_ordering() {
+        // The derived column is perfectly explained by the category, in a scrambled
+        // order. The real column is less so, but it's the one that counts.
+        let categories = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let real = vec![1.0, 3.0, 2.0, 5.0, 7.0, 6.0, 4.0, 3.5, 4.5];
+        let derived = vec![9.0, 9.0, 9.0, 1.0, 1.0, 1.0, 5.0, 5.0, 5.0];
+        let columns = vec![
+            discrete("c", categories, 3, false),
+            continuous("x", real),
+            continuous("derived", derived),
+        ];
+        let orders = association_orders(&Encoded { columns, rows: 9 }, 2);
+        // Means of x are 2, 6 and 4.
+        assert_eq!(orders[0], vec![0, 2, 1]);
+    }
+
+    #[test]
     fn two_categories_are_left_alone() {
-        let orders = association_orders(&encoded(vec![
+        let orders = orders_of(vec![
             discrete("c", vec![0.0, 1.0], 2, false),
             continuous("x", vec![9.0, 1.0]),
-        ]));
+        ]);
         assert_eq!(orders[0], vec![0, 1]);
     }
 }

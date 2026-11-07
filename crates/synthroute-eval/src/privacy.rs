@@ -272,6 +272,10 @@ pub struct PrivacyAudit {
     pub exact_copy_rate: f64,
     /// Share of holdout rows identical to a training row: what chance alone gives.
     pub holdout_exact_rate: Option<f64>,
+    /// Share of training rows identical to another training row. With few distinct
+    /// possible rows, any row matches a real one by chance, so this is the baseline
+    /// when there's no holdout set.
+    pub training_repeat_rate: f64,
     /// `None` without a holdout set.
     pub holdout_distance: Option<HoldoutDistance>,
     /// Median of nearest over second-nearest training distance. Near 0 means rows
@@ -453,6 +457,19 @@ fn row_keys(table: &Table, columns: &[(String, Role)]) -> Result<Vec<Vec<Option<
         .collect())
 }
 
+/// Share of rows identical to at least one other row.
+fn repeat_rate(rows: &[Vec<Option<String>>]) -> f64 {
+    if rows.is_empty() {
+        return 0.0;
+    }
+    let mut counts: BTreeMap<&Vec<Option<String>>, usize> = BTreeMap::new();
+    for row in rows {
+        *counts.entry(row).or_insert(0) += 1;
+    }
+    let repeated: usize = counts.values().filter(|count| **count > 1).sum();
+    repeated as f64 / rows.len() as f64
+}
+
 fn exact_rate(rows: &[Vec<Option<String>>], against: &BTreeSet<&Vec<Option<String>>>) -> f64 {
     if rows.is_empty() {
         return 0.0;
@@ -508,6 +525,7 @@ pub fn privacy_audit(
 
     let train_keys = row_keys(&train, &columns)?;
     let train_set: BTreeSet<&Vec<Option<String>>> = train_keys.iter().collect();
+    let training_repeat_rate = repeat_rate(&train_keys);
     let exact_copy_rate = exact_rate(&row_keys(&synthetic, &columns)?, &train_set);
     let holdout_exact_rate = holdout
         .as_ref()
@@ -587,7 +605,7 @@ pub fn privacy_audit(
 
     let (risk, findings) = assess(
         exact_copy_rate,
-        holdout_exact_rate,
+        holdout_exact_rate.unwrap_or(training_repeat_rate),
         holdout_distance.as_ref(),
         median_nndr,
         holdout_median_nndr,
@@ -597,6 +615,7 @@ pub fn privacy_audit(
         risk,
         exact_copy_rate,
         holdout_exact_rate,
+        training_repeat_rate,
         holdout_distance,
         median_nndr,
         holdout_median_nndr,
@@ -610,7 +629,7 @@ pub fn privacy_audit(
 /// and are listed in `docs/clean-room/DECISIONS.md` (D-061).
 fn assess(
     exact_copy_rate: f64,
-    holdout_exact_rate: Option<f64>,
+    chance_copy_rate: f64,
     holdout_distance: Option<&HoldoutDistance>,
     median_nndr: f64,
     holdout_median_nndr: Option<f64>,
@@ -624,7 +643,7 @@ fn assess(
         }
     };
 
-    let excess_copies = exact_copy_rate - holdout_exact_rate.unwrap_or(0.0);
+    let excess_copies = exact_copy_rate - chance_copy_rate;
     if excess_copies > 0.05 {
         raise(Risk::High, &mut risk);
         findings.push(format!(
@@ -997,6 +1016,64 @@ mod tests {
         .unwrap();
         assert!(audit.exact_copy_rate < 0.01);
         assert_eq!(audit.risk, Risk::High, "{:?}", audit.findings);
+    }
+
+    #[test]
+    fn a_table_with_few_possible_rows_is_not_a_false_alarm() {
+        // Two low-variety columns: nearly any row matches a real one by chance.
+        let mut rng = SynthRng::new(4);
+        let mut rows = |count: usize| -> Table {
+            let a: Vec<Option<String>> = (0..count)
+                .map(|_| Some(format!("a{}", rng.below(2))))
+                .collect();
+            let b: Vec<Option<String>> = (0..count)
+                .map(|_| Some(format!("b{}", rng.below(2))))
+                .collect();
+            Table::new(vec![Column::string("a", a), Column::string("b", b)]).unwrap()
+        };
+        let meta = TableMeta {
+            columns: [
+                ("a".to_string(), ColumnMeta::categorical()),
+                ("b".to_string(), ColumnMeta::categorical()),
+            ]
+            .into_iter()
+            .collect(),
+            ..TableMeta::default()
+        };
+        let train = rows(500);
+        let fresh = rows(500);
+        let audit = privacy_audit(&train, None, &fresh, &meta, &AuditOptions::default()).unwrap();
+        close(audit.exact_copy_rate, 1.0);
+        close(audit.training_repeat_rate, 1.0);
+        assert_eq!(audit.risk, Risk::Low, "{:?}", audit.findings);
+        assert!(
+            !audit.findings.iter().any(|f| f.contains("exact copies")),
+            "{:?}",
+            audit.findings
+        );
+    }
+
+    #[test]
+    fn a_copy_is_still_caught_without_a_holdout_when_real_rows_are_unique() {
+        let train = population(400, 1);
+        let audit = privacy_audit(
+            &train,
+            None,
+            &train,
+            &audit_meta(),
+            &AuditOptions::default(),
+        )
+        .unwrap();
+        close(audit.training_repeat_rate, 0.0);
+        assert_eq!(audit.risk, Risk::High, "{:?}", audit.findings);
+    }
+
+    #[test]
+    fn repeat_rate_counts_every_row_that_has_a_twin() {
+        let row = |text: &str| vec![Some(text.to_string())];
+        close(repeat_rate(&[row("a"), row("a"), row("b"), row("c")]), 0.5);
+        close(repeat_rate(&[row("a"), row("b")]), 0.0);
+        close(repeat_rate(&[]), 0.0);
     }
 
     #[test]

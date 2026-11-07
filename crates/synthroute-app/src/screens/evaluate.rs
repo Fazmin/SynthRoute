@@ -239,54 +239,95 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
         message(ui, tone, &hint.message);
     }
 
-    if let Some(audit) = &scores.audit {
+    if !scores.audits.is_empty() {
         section(ui, "Privacy");
-        let (tone, word) = match audit.risk {
-            Risk::Low => (Tone::Good, "No sign of copied rows."),
-            Risk::Medium => (Tone::Warn, "Some signs of copied rows."),
-            Risk::High => (Tone::Bad, "This data may give away real rows."),
-        };
-        message(ui, tone, word);
-        egui::Grid::new("audit")
-            .num_columns(2)
-            .spacing([18.0, 4.0])
-            .show(ui, |ui| {
-                ui.label("Exact copies of training rows");
-                ui.label(format!("{:.2}%", audit.exact_copy_rate * 100.0));
-                ui.end_row();
-                if let Some(distance) = &audit.holdout_distance {
-                    ui.label("Rows closer to training data than unseen data");
-                    ui.label(format!(
-                        "{:.1}% (about 50% is expected)",
-                        distance.closer_to_train_share * 100.0
-                    ));
+        let many = scores.audits.len() > 1;
+        for (table, audit) in &scores.audits {
+            if many {
+                ui.label(RichText::new(table).strong());
+            }
+            let (tone, word) = match audit.risk {
+                Risk::Low => (Tone::Good, "No sign of copied rows."),
+                Risk::Medium => (Tone::Warn, "Some privacy risk. See the notes below."),
+                Risk::High => (Tone::Bad, "This data may give away real rows."),
+            };
+            message(ui, tone, word);
+            egui::Grid::new(("audit", table))
+                .num_columns(2)
+                .spacing([18.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Exact copies of training rows");
+                    ui.label(format!("{:.2}%", audit.exact_copy_rate * 100.0));
                     ui.end_row();
-                }
-                if let Some(attribute) = &audit.attribute_disclosure {
-                    ui.label("Protection against guessing a sensitive value");
-                    ui.label(format!("{:.0}%", attribute.score * 100.0));
+                    match audit.holdout_exact_rate {
+                        Some(rate) => {
+                            ui.label("Unseen rows that match a training row");
+                            ui.label(format!("{:.2}%, for comparison", rate * 100.0));
+                        }
+                        None => {
+                            ui.label("Real rows that repeat another real row");
+                            ui.label(format!(
+                                "{:.2}%, for comparison",
+                                audit.training_repeat_rate * 100.0
+                            ));
+                        }
+                    }
                     ui.end_row();
-                }
-            });
-        for finding in &audit.findings {
-            muted(ui, finding);
+                    if let Some(distance) = &audit.holdout_distance {
+                        ui.label("Rows closer to training data than unseen data");
+                        ui.label(format!(
+                            "{:.1}% (about 50% is expected)",
+                            distance.closer_to_train_share * 100.0
+                        ));
+                        ui.end_row();
+                    }
+                    if let Some(attribute) = &audit.attribute_disclosure {
+                        ui.label("Protection against guessing a sensitive value");
+                        ui.label(format!("{:.0}%", attribute.score * 100.0));
+                        ui.end_row();
+                    }
+                });
+            for finding in &audit.findings {
+                muted(ui, finding);
+            }
         }
     }
 
-    if !scores.comparisons.is_empty() {
+    let tables: Vec<String> = scores.comparisons.keys().cloned().collect();
+    let active = project
+        .active_table_name()
+        .filter(|name| scores.comparisons.contains_key(name))
+        .or_else(|| tables.first().cloned())
+        .unwrap_or_default();
+    if tables.len() > 1 {
+        section(ui, "Look at a table");
+        let mut choose = None;
+        ui.horizontal_wrapped(|ui| {
+            for name in &tables {
+                if ui.selectable_label(*name == active, name).clicked() {
+                    choose = Some(name.clone());
+                }
+            }
+        });
+        if let Some(name) = choose {
+            project.active_table = Some(name);
+        }
+    }
+    let charts = scores.comparisons.get(&active).cloned().unwrap_or_default();
+    if !charts.is_empty() {
         section(ui, "Compare a column");
         let selected = project
             .chart_column
             .clone()
-            .filter(|name| scores.comparisons.iter().any(|chart| &chart.column == name))
-            .unwrap_or_else(|| scores.comparisons[0].column.clone());
+            .filter(|name| charts.iter().any(|chart| &chart.column == name))
+            .unwrap_or_else(|| charts[0].column.clone());
         let mut chosen = selected.clone();
         ui.horizontal(|ui| {
             let name = ui.label("Column");
             egui::ComboBox::from_id_salt("chart-column")
                 .selected_text(chosen.clone())
                 .show_ui(ui, |ui| {
-                    for chart in &scores.comparisons {
+                    for chart in &charts {
                         ui.selectable_value(&mut chosen, chart.column.clone(), &chart.column);
                     }
                 })
@@ -297,11 +338,7 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
             project.chart_column = Some(chosen.clone());
         }
         ui.add_space(4.0);
-        if let Some(chart) = scores
-            .comparisons
-            .iter()
-            .find(|chart| chart.column == chosen)
-        {
+        if let Some(chart) = charts.iter().find(|chart| chart.column == chosen) {
             if chart.numeric {
                 numeric_chart(ui, chart, &palette);
             } else {
@@ -310,7 +347,7 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
         }
     }
 
-    if let Some(grid) = &scores.pairs {
+    if let Some(grid) = scores.pairs.get(&active) {
         pair_section(ui, grid, &palette);
     }
 
@@ -327,7 +364,11 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
             let mut rows = scores.quality.column_shapes.clone();
             rows.sort_by(|a, b| a.score.total_cmp(&b.score));
             for row in &rows {
-                ui.label(&row.column);
+                if tables.len() > 1 {
+                    ui.label(format!("{}.{}", row.table, row.column));
+                } else {
+                    ui.label(&row.column);
+                }
                 score_bar(ui, row.score);
                 muted(ui, &row.metric);
                 ui.end_row();

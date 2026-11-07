@@ -4,7 +4,7 @@ use egui::{RichText, Ui};
 use synthroute::{CategoryEncoding, DistributionKind, Sdtype};
 
 use crate::app::SynthRouteApp;
-use crate::state::{ModelChoice, Screen};
+use crate::state::{ModelChoice, ModelHandle, Project, Screen};
 use crate::theme::Palette;
 use crate::widgets::{
     Tone, empty_state, labeled, message, muted, primary_button, screen_header, section,
@@ -18,38 +18,66 @@ fn encoding_label(encoding: CategoryEncoding) -> &'static str {
     }
 }
 
-fn distribution_picker(ui: &mut Ui, id: &str, label: egui::Id, value: &mut DistributionKind) {
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(value.name())
-        .show_ui(ui, |ui| {
-            for kind in DistributionKind::ALL {
-                ui.selectable_value(value, kind, kind.name());
-            }
-        })
-        .response
-        .labelled_by(label);
+/// The column shapes this model allows.
+fn shapes_for(model: ModelChoice) -> Vec<DistributionKind> {
+    DistributionKind::ALL
+        .iter()
+        .copied()
+        .filter(|kind| model.allows_kernel_density() || *kind != DistributionKind::GaussianKde)
+        .collect()
 }
 
-fn copula_settings(ui: &mut Ui, project: &mut crate::state::Project) {
+fn copula_settings(ui: &mut Ui, project: &mut Project) {
     let active = project.active_table_name().unwrap_or_default();
+    let names: Vec<String> = project.metadata.tables.keys().cloned().collect();
     let Some(meta) = project.metadata.tables.get(&active).cloned() else {
         return;
     };
+    let model = project.train.model;
+    let shapes = shapes_for(model);
     let settings = &mut project.train;
+    if !model.allows_kernel_density()
+        && settings.default_distribution == DistributionKind::GaussianKde
+    {
+        settings.default_distribution = DistributionKind::Beta;
+    }
     ui.horizontal(|ui| {
         let name = ui.label("Default column shape");
-        distribution_picker(
-            ui,
-            "default-distribution",
-            name.id,
-            &mut settings.default_distribution,
-        );
+        egui::ComboBox::from_id_salt("default-distribution")
+            .selected_text(settings.default_distribution.name())
+            .show_ui(ui, |ui| {
+                for kind in &shapes {
+                    ui.selectable_value(&mut settings.default_distribution, *kind, kind.name());
+                }
+            })
+            .response
+            .labelled_by(name.id);
     });
+    let mut choose_table = None;
     egui::CollapsingHeader::new("Set a shape or encoding per column").show(ui, |ui| {
-        muted(
-            ui,
-            "Kernel density follows unusual shapes most closely, and takes longest.",
-        );
+        if names.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                for name in &names {
+                    if ui.selectable_label(*name == active, name).clicked() {
+                        choose_table = Some(name.clone());
+                    }
+                }
+            });
+        }
+        if model.allows_kernel_density() {
+            muted(
+                ui,
+                "Kernel density follows unusual shapes most closely, and takes longest.",
+            );
+        }
+        let distributions = settings
+            .numerical_distributions
+            .entry(active.clone())
+            .or_default();
+        let encodings = settings
+            .category_encodings
+            .entry(active.clone())
+            .or_default();
         egui::Grid::new("column-settings")
             .num_columns(2)
             .spacing([18.0, 4.0])
@@ -60,36 +88,35 @@ fn copula_settings(ui: &mut Ui, project: &mut crate::state::Project) {
                     }
                     if column.sdtype.is_continuous() {
                         let column_name = ui.label(name);
-                        let mut current = settings.numerical_distributions.get(name).copied();
+                        let mut current = distributions.get(name).copied();
                         let shown =
                             current.map_or("Default".to_string(), |kind| kind.name().to_string());
-                        egui::ComboBox::from_id_salt(format!("dist-{name}"))
+                        egui::ComboBox::from_id_salt(format!("dist-{active}-{name}"))
                             .selected_text(shown)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut current, None, "Default");
-                                for kind in DistributionKind::ALL {
-                                    ui.selectable_value(&mut current, Some(kind), kind.name());
+                                for kind in &shapes {
+                                    ui.selectable_value(&mut current, Some(*kind), kind.name());
                                 }
                             })
                             .response
                             .labelled_by(column_name.id);
                         match current {
                             Some(kind) => {
-                                settings.numerical_distributions.insert(name.clone(), kind);
+                                distributions.insert(name.clone(), kind);
                             }
                             None => {
-                                settings.numerical_distributions.remove(name);
+                                distributions.remove(name);
                             }
                         }
                         ui.end_row();
                     } else if column.sdtype.is_discrete() {
                         let column_name = ui.label(name);
-                        let mut current = settings
-                            .category_encodings
+                        let mut current = encodings
                             .get(name)
                             .copied()
                             .unwrap_or(CategoryEncoding::Uniform);
-                        egui::ComboBox::from_id_salt(format!("enc-{name}"))
+                        egui::ComboBox::from_id_salt(format!("enc-{active}-{name}"))
                             .selected_text(encoding_label(current))
                             .show_ui(ui, |ui| {
                                 for encoding in [
@@ -107,18 +134,21 @@ fn copula_settings(ui: &mut Ui, project: &mut crate::state::Project) {
                             .response
                             .labelled_by(column_name.id);
                         if current == CategoryEncoding::Uniform {
-                            settings.category_encodings.remove(name);
+                            encodings.remove(name);
                         } else {
-                            settings.category_encodings.insert(name.clone(), current);
+                            encodings.insert(name.clone(), current);
                         }
                         ui.end_row();
                     }
                 }
             });
     });
+    if let Some(name) = choose_table {
+        project.active_table = Some(name);
+    }
 }
 
-fn common_settings(ui: &mut Ui, project: &mut crate::state::Project) {
+fn common_settings(ui: &mut Ui, project: &mut Project) {
     let active = project.active_table_name().unwrap_or_default();
     let sensitive: Vec<String> = project
         .metadata
@@ -134,6 +164,7 @@ fn common_settings(ui: &mut Ui, project: &mut crate::state::Project) {
                 .collect()
         })
         .unwrap_or_default();
+    let model = project.train.model;
     let settings = &mut project.train;
     ui.checkbox(
         &mut settings.enforce_min_max,
@@ -143,15 +174,17 @@ fn common_settings(ui: &mut Ui, project: &mut crate::state::Project) {
         &mut settings.enforce_rounding,
         "Match the real number of decimal places",
     );
-    ui.horizontal(|ui| {
-        labeled(ui, "Hold back", |ui| {
-            ui.add(
-                egui::Slider::new(&mut settings.holdout_share, 0.0..=0.5)
-                    .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
-            )
+    if model.supports_holdout() {
+        ui.horizontal(|ui| {
+            labeled(ui, "Hold back", |ui| {
+                ui.add(
+                    egui::Slider::new(&mut settings.holdout_share, 0.0..=0.5)
+                        .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+                )
+            });
+            muted(ui, "of rows, to test whether the model memorized its data.");
         });
-        muted(ui, "of rows, to test whether the model memorized its data.");
-    });
+    }
     ui.horizontal(|ui| {
         labeled(ui, "Seed", |ui| {
             ui.add(egui::DragValue::new(&mut settings.seed))
@@ -164,21 +197,44 @@ fn common_settings(ui: &mut Ui, project: &mut crate::state::Project) {
         });
         muted(ui, "Like en_US, fr_CA");
     });
+    if model == ModelChoice::MultiTable {
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut settings.share_child_correlation,
+            "Share one correlation across each table's children",
+        );
+        muted(
+            ui,
+            "This needs far fewer columns, and gives up how correlations differ between parents. Try it if training stops at the column limit.",
+        );
+        ui.horizontal(|ui| {
+            labeled(ui, "Column limit", |ui| {
+                ui.add(egui::DragValue::new(&mut settings.max_extended_columns).range(10..=20_000))
+            });
+            muted(ui, "Higher limits use much more memory and time.");
+        });
+    }
     if !sensitive.is_empty() {
         ui.add_space(4.0);
-        ui.label("Keep repeats in these columns, with fake values:");
+        ui.label(format!(
+            "Keep repeats in these columns of {active}, with fake values:"
+        ));
         muted(
             ui,
             "Each real value always maps to the same fake one, so frequencies and links survive.",
         );
+        let chosen = settings
+            .pseudo_anonymized
+            .entry(active.clone())
+            .or_default();
         ui.horizontal_wrapped(|ui| {
             for column in &sensitive {
-                let mut ticked = settings.pseudo_anonymized.contains(column);
+                let mut ticked = chosen.contains(column);
                 if ui.checkbox(&mut ticked, column).changed() {
                     if ticked {
-                        settings.pseudo_anonymized.insert(column.clone());
+                        chosen.insert(column.clone());
                     } else {
-                        settings.pseudo_anonymized.remove(column);
+                        chosen.remove(column);
                     }
                 }
             }
@@ -186,76 +242,36 @@ fn common_settings(ui: &mut Ui, project: &mut crate::state::Project) {
     }
 }
 
-pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
-    screen_header(
-        ui,
-        "Train",
-        "Teach a model the patterns in your data. It can then generate as many new rows as you need.",
-    );
-    let blocker = app.training_blocker();
+fn current_model_section(ui: &mut Ui, project: &Project, export: &mut bool) {
     let palette = Palette::of(ui.ctx());
-    let Some(project) = app.project.as_mut() else {
-        return;
+    let Some(model) = &project.model else { return };
+    section(ui, "Current model");
+    ui.label(format!(
+        "{} trained on {} rows, with {} rows held back.",
+        model.handle.name(),
+        model.train_rows(),
+        model.holdout_rows(),
+    ));
+    ui.label(
+        RichText::new(
+            "Model files can contain values from your data, such as categories and ranges, and aren't encrypted.",
+        )
+        .color(palette.muted),
+    );
+    if ui.button("Save a copy of the model").clicked() {
+        *export = true;
+    }
+    let active = project.active_table_name().unwrap_or_default();
+    let learned = match &model.handle {
+        ModelHandle::Single(synthesizer) => synthesizer.learned_distributions(),
+        ModelHandle::Multi(synthesizer) => synthesizer.learned_distributions(&active),
     };
-    if !project.has_data() {
-        empty_state(
+    if let Ok(learned) = learned
+        && !learned.is_empty()
+    {
+        egui::CollapsingHeader::new(format!("What each column of {active} learned")).show(
             ui,
-            "No tables yet",
-            "Add a table on the Data step, then come back to train a model.",
-        );
-        return;
-    }
-    if let Some(blocker) = &blocker {
-        message(ui, Tone::Warn, blocker);
-        ui.add_space(6.0);
-    }
-    if project.model_is_stale {
-        message(
-            ui,
-            Tone::Warn,
-            "The schema, rules or data changed after this model was trained. Train again to apply the changes.",
-        );
-        ui.add_space(6.0);
-    }
-
-    section(ui, "Model");
-    for choice in ModelChoice::ALL {
-        ui.radio_value(
-            &mut project.train.model,
-            choice,
-            RichText::new(choice.title()).strong(),
-        );
-        ui.indent(("model", choice.title()), |ui| {
-            muted(ui, choice.description());
-        });
-    }
-    ui.add_space(4.0);
-    if project.train.model == ModelChoice::GaussianCopula {
-        copula_settings(ui, project);
-    }
-    egui::CollapsingHeader::new("More settings")
-        .default_open(false)
-        .show(ui, |ui| {
-            common_settings(ui, project);
-        });
-
-    let mut export = false;
-    if let Some(model) = &project.model {
-        section(ui, "Current model");
-        ui.label(format!(
-            "{} trained on {} rows, with {} rows held back.",
-            model.synthesizer.parameters().name(),
-            model.train.nrows(),
-            model.holdout.as_ref().map_or(0, synthroute::Table::nrows),
-        ));
-        ui.label(RichText::new("Model files can contain values from your data, such as categories and ranges, and aren't encrypted.").color(palette.muted));
-        if ui.button("Save a copy of the model").clicked() {
-            export = true;
-        }
-        if let Ok(learned) = model.synthesizer.learned_distributions()
-            && !learned.is_empty()
-        {
-            egui::CollapsingHeader::new("What each column learned").show(ui, |ui| {
+            |ui| {
                 egui::Grid::new("learned")
                     .num_columns(3)
                     .striped(true)
@@ -277,9 +293,64 @@ pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
                             ui.end_row();
                         }
                     });
-            });
-        }
+            },
+        );
     }
+}
+
+pub fn show(app: &mut SynthRouteApp, ui: &mut Ui) {
+    screen_header(
+        ui,
+        "Train",
+        "Teach a model the patterns in your data. It can then generate as many new rows as you need.",
+    );
+    let blocker = app.training_blocker();
+    let Some(project) = app.project.as_mut() else {
+        return;
+    };
+    if !project.has_data() {
+        empty_state(
+            ui,
+            "No tables yet",
+            "Add a table on the Data step, then come back to train a model.",
+        );
+        return;
+    }
+    project.settle_model_choice();
+    if let Some(blocker) = &blocker {
+        message(ui, Tone::Warn, blocker);
+        ui.add_space(6.0);
+    }
+    if project.model_is_stale {
+        message(
+            ui,
+            Tone::Warn,
+            "The schema, rules or data changed after this model was trained. Train again to apply the changes.",
+        );
+        ui.add_space(6.0);
+    }
+
+    section(ui, "Model");
+    for choice in ModelChoice::available(project.tables.len()) {
+        ui.radio_value(
+            &mut project.train.model,
+            *choice,
+            RichText::new(choice.title()).strong(),
+        );
+        ui.indent(("model", choice.title()), |ui| {
+            muted(ui, choice.description());
+        });
+    }
+    ui.add_space(4.0);
+    copula_settings(ui, project);
+    egui::CollapsingHeader::new("More settings")
+        .default_open(false)
+        .show(ui, |ui| {
+            common_settings(ui, project);
+        });
+
+    let mut export = false;
+    current_model_section(ui, project, &mut export);
 
     if export
         && let Some(path) = rfd::FileDialog::new()

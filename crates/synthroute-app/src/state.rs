@@ -10,8 +10,8 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use synthroute::{
-    CategoryEncoding, CommonOptions, Constraint, DistributionKind, GaussianCopulaConfig, Metadata,
-    ModelConfig, RuleSuggestion, Synthesizer, Table,
+    CategoryEncoding, CommonOptions, Constraint, Dataset, DistributionKind, GaussianCopulaConfig,
+    HmaConfig, Metadata, ModelConfig, MultiSynthesizer, RuleSuggestion, Synthesizer, Table,
 };
 use synthroute_core::pii_radar::PiiFinding;
 use synthroute_eval::{
@@ -91,9 +91,10 @@ pub fn profile(table: &Table) -> Vec<ColumnProfile> {
         .collect()
 }
 
-/// A rule suggestion and whether the user has ticked it.
+/// A rule suggestion, the table it's for, and whether the user has ticked it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SuggestionRow {
+    pub table: String,
     pub suggestion: RuleSuggestion,
     pub selected: bool,
 }
@@ -102,14 +103,23 @@ pub struct SuggestionRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelChoice {
     GaussianCopula,
+    MultiTable,
 }
 
 impl ModelChoice {
-    pub const ALL: [ModelChoice; 1] = [ModelChoice::GaussianCopula];
+    /// The models that fit a project with this many tables.
+    pub fn available(tables: usize) -> &'static [ModelChoice] {
+        if tables > 1 {
+            &[ModelChoice::MultiTable]
+        } else {
+            &[ModelChoice::GaussianCopula]
+        }
+    }
 
     pub fn title(self) -> &'static str {
         match self {
             ModelChoice::GaussianCopula => "Gaussian copula",
+            ModelChoice::MultiTable => "Linked tables (HMA)",
         }
     }
 
@@ -119,7 +129,20 @@ impl ModelChoice {
             ModelChoice::GaussianCopula => {
                 "A fast statistical model, and the best place to start. It learns each column's shape and how columns move together. It trains in seconds."
             }
+            ModelChoice::MultiTable => {
+                "Learns each table, and how each parent row shapes its child rows: how many there are, and what they look like. Works best with a few tables and one or two levels of links."
+            }
         }
+    }
+
+    /// Whether this model can hold back rows to test for memorization.
+    pub fn supports_holdout(self) -> bool {
+        self != ModelChoice::MultiTable
+    }
+
+    /// Whether this model learns a kernel density shape.
+    pub fn allows_kernel_density(self) -> bool {
+        self != ModelChoice::MultiTable
     }
 }
 
@@ -129,15 +152,21 @@ impl ModelChoice {
 pub struct TrainSettings {
     pub model: ModelChoice,
     pub default_distribution: DistributionKind,
-    pub numerical_distributions: BTreeMap<String, DistributionKind>,
-    pub category_encodings: BTreeMap<String, CategoryEncoding>,
+    /// Column shapes, by table and then by column.
+    pub numerical_distributions: BTreeMap<String, BTreeMap<String, DistributionKind>>,
+    /// Category encodings, by table and then by column.
+    pub category_encodings: BTreeMap<String, BTreeMap<String, CategoryEncoding>>,
     pub enforce_min_max: bool,
     pub enforce_rounding: bool,
     pub locales: String,
-    pub pseudo_anonymized: BTreeSet<String>,
+    /// Columns that keep repeats with fake values, by table.
+    pub pseudo_anonymized: BTreeMap<String, BTreeSet<String>>,
     /// Share of rows held back to test for memorization. 0 holds back nothing.
     pub holdout_share: f64,
     pub seed: u64,
+    /// Use one correlation for all of a table's children, which needs fewer columns.
+    pub share_child_correlation: bool,
+    pub max_extended_columns: usize,
 }
 
 impl Default for TrainSettings {
@@ -150,34 +179,62 @@ impl Default for TrainSettings {
             enforce_min_max: true,
             enforce_rounding: true,
             locales: "en_US".to_string(),
-            pseudo_anonymized: BTreeSet::new(),
+            pseudo_anonymized: BTreeMap::new(),
             holdout_share: 0.2,
             seed: 0,
+            share_child_correlation: false,
+            max_extended_columns: HmaConfig::default().max_extended_columns,
         }
     }
 }
 
 impl TrainSettings {
-    /// The library settings these choices stand for.
-    pub fn model_config(&self) -> ModelConfig {
-        let common = CommonOptions {
-            enforce_min_max_values: self.enforce_min_max,
-            enforce_rounding: self.enforce_rounding,
-            locales: self
-                .locales
-                .split(',')
-                .map(|locale| locale.trim().to_string())
-                .filter(|locale| !locale.is_empty())
+    fn table_config(&self, table: &str) -> GaussianCopulaConfig {
+        GaussianCopulaConfig {
+            common: CommonOptions {
+                enforce_min_max_values: self.enforce_min_max,
+                enforce_rounding: self.enforce_rounding,
+                locales: self
+                    .locales
+                    .split(',')
+                    .map(|locale| locale.trim().to_string())
+                    .filter(|locale| !locale.is_empty())
+                    .collect(),
+                pseudo_anonymized_columns: self
+                    .pseudo_anonymized
+                    .get(table)
+                    .cloned()
+                    .unwrap_or_default(),
+            },
+            default_distribution: self.default_distribution,
+            numerical_distributions: self
+                .numerical_distributions
+                .get(table)
+                .cloned()
+                .unwrap_or_default(),
+            category_encodings: self
+                .category_encodings
+                .get(table)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The library settings for a single-table model.
+    pub fn model_config(&self, table: &str) -> ModelConfig {
+        ModelConfig::GaussianCopula(self.table_config(table))
+    }
+
+    /// The library settings for a multi-table model.
+    pub fn hma_config(&self, tables: &[String]) -> HmaConfig {
+        HmaConfig {
+            tables: tables
+                .iter()
+                .map(|table| (table.clone(), self.table_config(table)))
                 .collect(),
-            pseudo_anonymized_columns: self.pseudo_anonymized.clone(),
-        };
-        match self.model {
-            ModelChoice::GaussianCopula => ModelConfig::GaussianCopula(GaussianCopulaConfig {
-                common,
-                default_distribution: self.default_distribution,
-                numerical_distributions: self.numerical_distributions.clone(),
-                category_encodings: self.category_encodings.clone(),
-            }),
+            share_child_correlation: self.share_child_correlation,
+            max_extended_columns: self.max_extended_columns,
+            ..HmaConfig::default()
         }
     }
 }
@@ -190,10 +247,12 @@ pub struct ConditionRow {
 }
 
 /// Everything the Generate screen sets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GenerateSettings {
     pub rows: usize,
+    /// For linked tables: multiplies the rows of tables with no parent.
+    pub scale: f64,
     pub seed: u64,
     pub batch_size: usize,
     pub max_tries: usize,
@@ -204,6 +263,7 @@ impl Default for GenerateSettings {
     fn default() -> Self {
         Self {
             rows: 1000,
+            scale: 1.0,
             seed: 0,
             batch_size: 0,
             max_tries: 100,
@@ -212,13 +272,50 @@ impl Default for GenerateSettings {
     }
 }
 
+/// A trained model of either kind.
+#[derive(Clone)]
+pub enum ModelHandle {
+    Single(Arc<Synthesizer>),
+    Multi(Arc<MultiSynthesizer>),
+}
+
+impl ModelHandle {
+    pub fn name(&self) -> &'static str {
+        match self {
+            ModelHandle::Single(model) => model.parameters().name(),
+            ModelHandle::Multi(_) => "Linked tables (HMA)",
+        }
+    }
+
+    pub fn metadata(&self) -> Metadata {
+        match self {
+            ModelHandle::Single(model) => model.metadata(),
+            ModelHandle::Multi(model) => model.metadata(),
+        }
+    }
+}
+
 /// A trained model and the real rows around it.
 #[derive(Clone)]
 pub struct TrainedModel {
-    pub synthesizer: Arc<Synthesizer>,
+    pub handle: ModelHandle,
     pub path: PathBuf,
-    pub train: Table,
-    pub holdout: Option<Table>,
+    pub train: Dataset,
+    pub holdout: Option<Dataset>,
+}
+
+impl TrainedModel {
+    pub fn train_rows(&self) -> usize {
+        self.train.values().map(Table::nrows).sum()
+    }
+
+    pub fn holdout_rows(&self) -> usize {
+        self.holdout
+            .iter()
+            .flat_map(|data| data.values())
+            .map(Table::nrows)
+            .sum()
+    }
 }
 
 /// All scores for one generated dataset.
@@ -226,10 +323,12 @@ pub struct TrainedModel {
 pub struct Scores {
     pub quality: QualityReport,
     pub diagnostic: DiagnosticReport,
-    pub audit: Option<PrivacyAudit>,
+    /// One audit per table with modeled columns.
+    pub audits: Vec<(String, PrivacyAudit)>,
     pub hints: Vec<Hint>,
-    pub comparisons: Vec<ColumnComparison>,
-    pub pairs: Option<PairGrid>,
+    /// Chart data, by table.
+    pub comparisons: BTreeMap<String, Vec<ColumnComparison>>,
+    pub pairs: BTreeMap<String, PairGrid>,
 }
 
 /// One entry in a saved project's list of tables.
@@ -246,12 +345,11 @@ pub struct SavedTable {
 pub struct SavedProject {
     pub tables: Vec<SavedTable>,
     pub metadata: Option<Metadata>,
-    pub rules: Vec<Constraint>,
+    pub rules: BTreeMap<String, Vec<Constraint>>,
     pub train: TrainSettings,
     pub generate: GenerateSettings,
     pub model_path: Option<PathBuf>,
-    pub model_table: Option<String>,
-    pub synthetic_path: Option<PathBuf>,
+    pub synthetic_paths: BTreeMap<String, PathBuf>,
 }
 
 /// The open project.
@@ -262,15 +360,15 @@ pub struct Project {
     pub active_table: Option<String>,
     pub metadata: Metadata,
     pub findings: BTreeMap<String, Vec<PiiFinding>>,
-    pub rules: Vec<Constraint>,
+    pub rules: BTreeMap<String, Vec<Constraint>>,
     pub suggestions: Vec<SuggestionRow>,
     pub train: TrainSettings,
     pub model: Option<TrainedModel>,
     /// True when the schema or rules changed after training.
     pub model_is_stale: bool,
     pub generate: GenerateSettings,
-    pub synthetic: Option<Table>,
-    pub synthetic_path: Option<PathBuf>,
+    pub synthetic: Option<Dataset>,
+    pub synthetic_paths: BTreeMap<String, PathBuf>,
     pub scores: Option<Scores>,
     pub chart_column: Option<String>,
     pub draft_rule: crate::screens::rules::DraftRule,
@@ -289,14 +387,14 @@ impl Project {
             active_table: None,
             metadata: Metadata::new(),
             findings: BTreeMap::new(),
-            rules: Vec::new(),
+            rules: BTreeMap::new(),
             suggestions: Vec::new(),
             train: TrainSettings::default(),
             model: None,
             model_is_stale: false,
             generate: GenerateSettings::default(),
             synthetic: None,
-            synthetic_path: None,
+            synthetic_paths: BTreeMap::new(),
             scores: None,
             chart_column: None,
             draft_rule: crate::screens::rules::DraftRule::default(),
@@ -322,11 +420,7 @@ impl Project {
             train: self.train.clone(),
             generate: self.generate.clone(),
             model_path: self.model.as_ref().map(|model| model.path.clone()),
-            model_table: self
-                .model
-                .as_ref()
-                .map(|model| model.synthesizer.table_name().to_string()),
-            synthetic_path: self.synthetic_path.clone(),
+            synthetic_paths: self.synthetic_paths.clone(),
         }
     }
 
@@ -338,18 +432,21 @@ impl Project {
             .or_else(|| self.tables.keys().next().cloned())
     }
 
+    /// All tables, as a dataset.
+    pub fn dataset(&self) -> Dataset {
+        self.tables
+            .iter()
+            .map(|(name, loaded)| (name.clone(), loaded.table.clone()))
+            .collect()
+    }
+
     /// Checks the schema against the data, and remembers any problem.
     pub fn check_schema(&mut self) {
         self.schema_problem = if self.metadata.tables.is_empty() {
             None
         } else {
-            let data: synthroute::Dataset = self
-                .tables
-                .iter()
-                .map(|(name, loaded)| (name.clone(), loaded.table.clone()))
-                .collect();
             self.metadata
-                .validate_data(&data)
+                .validate_data(&self.dataset())
                 .err()
                 .map(|error| error.to_string())
         };
@@ -366,9 +463,26 @@ impl Project {
         !self.tables.is_empty()
     }
 
-    /// True when there's one table and the model types for single tables apply.
-    pub fn is_single_table(&self) -> bool {
-        self.tables.len() == 1
+    /// Rules across all tables.
+    pub fn rule_count(&self) -> usize {
+        self.rules.values().map(Vec::len).sum()
+    }
+
+    /// Keeps the chosen model in step with the number of tables.
+    pub fn settle_model_choice(&mut self) {
+        let available = ModelChoice::available(self.tables.len());
+        if !available.contains(&self.train.model) {
+            self.train.model = available[0];
+        }
+    }
+
+    /// Rows generated, across all tables.
+    pub fn synthetic_rows(&self) -> usize {
+        self.synthetic
+            .iter()
+            .flat_map(|data| data.values())
+            .map(Table::nrows)
+            .sum()
     }
 }
 
@@ -400,11 +514,15 @@ mod tests {
         project.train.seed = 42;
         project.train.holdout_share = 0.1;
         project.generate.rows = 77;
-        project.rules.push(Constraint::Inequality {
-            low: "a".to_string(),
-            high: "b".to_string(),
-            strict: true,
-        });
+        project
+            .rules
+            .entry("t".to_string())
+            .or_default()
+            .push(Constraint::Inequality {
+                low: "a".to_string(),
+                high: "b".to_string(),
+                strict: true,
+            });
         let text = serde_json::to_string(&project.saved()).unwrap();
         let back: SavedProject = serde_json::from_str(&text).unwrap();
         assert_eq!(back, project.saved());
@@ -424,9 +542,48 @@ mod tests {
             ..TrainSettings::default()
         };
         assert_eq!(
-            settings.model_config().common().locales,
+            settings.model_config("t").common().locales,
             vec!["en_US", "fr_CA"]
         );
+    }
+
+    #[test]
+    fn per_table_settings_reach_only_their_table() {
+        let mut settings = TrainSettings::default();
+        settings
+            .numerical_distributions
+            .entry("a".to_string())
+            .or_default()
+            .insert("x".to_string(), DistributionKind::Gamma);
+        let config = settings.hma_config(&["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            config.tables["a"].numerical_distributions["x"],
+            DistributionKind::Gamma
+        );
+        assert!(config.tables["b"].numerical_distributions.is_empty());
+    }
+
+    #[test]
+    fn the_model_choice_follows_the_table_count() {
+        let mut project = Project::empty(1, "P".to_string());
+        project.settle_model_choice();
+        assert_eq!(project.train.model, ModelChoice::GaussianCopula);
+        for name in ["a", "b"] {
+            project.tables.insert(
+                name.to_string(),
+                LoadedTable {
+                    path: PathBuf::new(),
+                    table: Table::default(),
+                    fingerprint: String::new(),
+                    profile: Vec::new(),
+                },
+            );
+        }
+        project.settle_model_choice();
+        assert_eq!(project.train.model, ModelChoice::MultiTable);
+        project.tables.shift_remove("b");
+        project.settle_model_choice();
+        assert_eq!(project.train.model, ModelChoice::GaussianCopula);
     }
 
     #[test]

@@ -128,7 +128,10 @@ fn milestone_gate_the_whole_route_works_in_both_themes() {
     );
     snapshot_both_themes(&mut harness, "rules_found");
     click(&mut harness, "Add ticked rules");
-    assert_eq!(harness.state().project.as_ref().unwrap().rules.len(), found);
+    assert_eq!(
+        harness.state().project.as_ref().unwrap().rule_count(),
+        found
+    );
 
     click(&mut harness, "Next: train a model");
     assert_eq!(harness.state().screen, Screen::Train);
@@ -146,15 +149,7 @@ fn milestone_gate_the_whole_route_works_in_both_themes() {
     wait_for_work(&mut harness);
     notice_is_clear(&harness);
     assert_eq!(
-        harness
-            .state()
-            .project
-            .as_ref()
-            .unwrap()
-            .synthetic
-            .as_ref()
-            .unwrap()
-            .nrows(),
+        harness.state().project.as_ref().unwrap().synthetic_rows(),
         4000,
         "should match the rows trained on"
     );
@@ -199,13 +194,109 @@ fn quick_start_runs_the_route_and_lands_on_the_scores() {
     assert!(project.scores.is_some());
     // Quick start accepted PII Radar's finding, so no real email can reach the output.
     let synthetic = project.synthetic.as_ref().unwrap();
-    let emails = synthetic.column("rider_email").unwrap().data.as_labels();
+    let emails = synthetic["bike_rentals"]
+        .column("rider_email")
+        .unwrap()
+        .data
+        .as_labels();
     assert!(
         emails
             .iter()
             .flatten()
             .all(|email| !email.ends_with("@bikes.example"))
     );
+}
+
+#[test]
+fn milestone_gate_linked_tables_work_from_start_to_finish() {
+    let folder = clean_folder("linked");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try linked tables");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    let project = harness.state().project.as_ref().unwrap();
+    assert_eq!(project.tables.len(), 2);
+    assert_eq!(
+        project.metadata.relationships.len(),
+        1,
+        "the link should be detected"
+    );
+    snapshot_both_themes(&mut harness, "linked_data");
+
+    click_station(&mut harness, "Schema");
+    harness.get_by_label_contains("Each stations row can have many rentals rows");
+    snapshot_both_themes(&mut harness, "linked_schema");
+
+    click_station(&mut harness, "Train");
+    harness.get_by_label("Linked tables (HMA)");
+    snapshot_both_themes(&mut harness, "linked_train");
+    click(&mut harness, "Train model");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+
+    click(&mut harness, "Next: generate rows");
+    harness.get_by_label("Scale");
+    harness.state_mut().project.as_mut().unwrap().generate.scale = 0.5;
+    settle(&mut harness);
+    click(&mut harness, "Generate rows");
+    wait_for_work(&mut harness);
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    let project = harness.state().project.as_ref().unwrap();
+    let data = project.synthetic.as_ref().unwrap();
+    assert_eq!(data["stations"].nrows(), 150);
+    project.metadata.validate_data(data).unwrap();
+    snapshot_both_themes(&mut harness, "linked_generate");
+
+    click(&mut harness, "See the scores");
+    let scores = harness
+        .state()
+        .project
+        .as_ref()
+        .unwrap()
+        .scores
+        .clone()
+        .unwrap();
+    assert!(
+        scores
+            .quality
+            .properties
+            .iter()
+            .any(|p| p.name == "Cardinality")
+    );
+    let validity = scores
+        .diagnostic
+        .relationship_validity
+        .iter()
+        .find(|score| score.metric == "ReferentialIntegrity")
+        .unwrap();
+    assert_eq!(validity.score, 1.0);
+    harness.get_by_label("Look at a table");
+    snapshot_both_themes(&mut harness, "linked_evaluate");
+}
+
+#[test]
+fn a_linked_project_reopens_with_its_model_and_rows() {
+    let folder = clean_folder("linked-reopen");
+    let project_id = {
+        let mut harness = harness_for(new_app(&folder));
+        settle(&mut harness);
+        click(&mut harness, "Try linked tables");
+        wait_for_work(&mut harness);
+        click(&mut harness, "Quick start");
+        wait_for_work(&mut harness);
+        notice_is_clear(&harness);
+        harness.state().project.as_ref().unwrap().id
+    };
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    harness.state_mut().open_project(project_id).unwrap();
+    settle(&mut harness);
+    let project = harness.state().project.as_ref().unwrap();
+    assert!(project.model.is_some());
+    assert!(!project.model_is_stale, "the data hasn't changed");
+    assert_eq!(project.synthetic.as_ref().unwrap().len(), 2);
 }
 
 #[test]
