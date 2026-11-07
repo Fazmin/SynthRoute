@@ -20,6 +20,15 @@ pub enum Fixed {
     Interval(f64, f64),
 }
 
+/// How to get a column's marginal when fitting.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MarginalSpec {
+    /// Fit this shape to the column.
+    Fit(DistributionKind),
+    /// Use this marginal as it is.
+    Known(Marginal),
+}
+
 /// A fitted copula.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Copula {
@@ -32,20 +41,30 @@ impl Copula {
     /// Fits one marginal per column, then the correlation of their normal scores.
     /// All columns must have the same length.
     pub fn fit(columns: &[Vec<f64>], kinds: &[DistributionKind], job: &Job) -> Result<Copula> {
-        if columns.len() != kinds.len() {
+        let specs: Vec<MarginalSpec> = kinds.iter().copied().map(MarginalSpec::Fit).collect();
+        Self::fit_specs(columns, &specs, job)
+    }
+
+    /// Like [`Copula::fit`], but a column can use a marginal that's already known,
+    /// such as the uniform shape of an encoded category.
+    pub fn fit_specs(columns: &[Vec<f64>], specs: &[MarginalSpec], job: &Job) -> Result<Copula> {
+        if columns.len() != specs.len() {
             return Err(SynthError::Config(format!(
-                "{} columns but {} distribution kinds",
+                "{} columns but {} distribution choices",
                 columns.len(),
-                kinds.len()
+                specs.len()
             )));
         }
         job.check()?;
         job.stage("Learning column distributions");
         let fitted: Vec<(Marginal, Vec<f64>)> = columns
             .par_iter()
-            .zip(kinds.par_iter())
-            .map(|(column, kind)| {
-                let marginal = Marginal::fit(*kind, column);
+            .zip(specs.par_iter())
+            .map(|(column, spec)| {
+                let marginal = match spec {
+                    MarginalSpec::Fit(kind) => Marginal::fit(*kind, column),
+                    MarginalSpec::Known(marginal) => marginal.clone(),
+                };
                 let scores = column
                     .iter()
                     .map(|value| marginal.to_normal(*value))

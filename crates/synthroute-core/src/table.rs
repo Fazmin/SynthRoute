@@ -520,6 +520,20 @@ fn conform_column(name: &str, data: &ColumnData, meta: &ColumnMeta) -> Result<Co
     }
 }
 
+/// A stable SHA-256 hex digest of text.
+pub fn stable_hash(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Rounds microseconds to what a datetime format can represent, by formatting
+/// and reading back. Values the format can't read back are returned unchanged.
+pub fn normalize_datetime(micros: i64, format: &str) -> i64 {
+    parse_datetime(&format_datetime(micros, format), format).unwrap_or(micros)
+}
+
 /// Reads a finite number, or `None`. Rejects text like `inf` and `nan`.
 pub fn parse_number(text: &str) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
@@ -757,6 +771,22 @@ mod tests {
         let micros = parse_datetime("1969-12-31", "%Y-%m-%d").unwrap();
         assert_eq!(micros, -86_400_000_000);
         assert_eq!(format_datetime(micros, "%Y-%m-%d"), "1969-12-31");
+    }
+
+    #[test]
+    fn normalizing_rounds_to_the_format() {
+        let day = parse_datetime("2021-06-15", "%Y-%m-%d").unwrap();
+        assert_eq!(normalize_datetime(day + 3_600_000_000, "%Y-%m-%d"), day);
+        let stamp = 1_500_000;
+        assert_eq!(normalize_datetime(stamp, "%H:%M:%S.%f"), stamp);
+    }
+
+    #[test]
+    fn stable_hash_matches_a_published_vector() {
+        assert_eq!(
+            stable_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 synthroute-core.workspace = true
-burn.workspace = true
 ndarray.workspace = true
 rayon.workspace = true
 serde.workspace = true
