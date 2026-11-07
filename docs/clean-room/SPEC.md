@@ -119,7 +119,24 @@ Requirements in our own words, with citations. `[docs:x]` refers to a page in `S
 
 **Sequential:** MSAS: compute a statistic per sequence in real and synthetic data, compare the two sets with KSComplement, and average across columns [paper: Zhang 2022]. Statistics: sequence length; per-sequence mean, median, standard deviation; inter-row differences at a lag.
 
-**Disclosure protection:** to be specified from its docs page at milestone 2.
+**Disclosure protection** [docs:disclosure-protection]: simulates an attacker who knows some columns and guesses sensitive ones.
+- For each real row, the matching synthetic rows on the known columns vote on the sensitive values. A row's safety is the share of votes that aren't right on all sensitive columns. CAP protection is the mean.
+- Baseline: `1 − ∏(1 / n_values)` over sensitive columns. Score: `min(cap / baseline, 1)`.
+- When no synthetic row matches: `cap` skips the real row, `zero_cap` scores it 0, `generalized_cap` uses the closest rows by Hamming distance.
+- Numeric and datetime columns are discretized into 10 bins by default. Missing is its own category.
+- An estimate variant exists for large data.
+
+**Other metrics** [docs: per-metric pages]:
+- TVComplement: `1 − ½ Σ|R − S|`, ignoring missing.
+- CardinalityShapeSimilarity: KSComplement of child counts per parent, including parents with zero children.
+- CardinalityBoundaryAdherence: share of synthetic child counts within the real min and max.
+- MissingValueSimilarity: `1 − |S_p − R_p|`.
+- RangeCoverage: `1 − [max((min s − min r) / span, 0) + max((max r − max s) / span, 0)]`, clipped at 0. Going past the real range isn't penalized.
+- CategoryCoverage: share of real categories present in synthetic data.
+- StatisticSimilarity: `1 − |f(r) − f(s)| / span`, clipped at 0, for mean, median and standard deviation.
+- StatisticMSAS: KSComplement of a per-sequence statistic: mean, median, standard deviation, min or max.
+- InterRowMSAS: KSComplement of pooled differences between rows `n` apart, with `n` defaulting to 1, optionally on logs.
+- SequenceLengthSimilarity: KSComplement of sequence lengths.
 
 ## 13. Beyond SDV: our own features
 

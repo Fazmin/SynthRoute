@@ -23,6 +23,16 @@ Each entry is a choice the public sources leave open, with its independent basis
 | D-014 | Categorical encoding in the copula | Sort categories by descending frequency, breaking ties by value. Assign each a sub-interval of [0, 1] and draw uniformly inside it | Thesis section 4.3.2 uses this interval idea; the docs name a uniform encoder. Explicit tie-breaking keeps runs deterministic |
 | D-015 | Conditioning on a category | Sequential truncated draws with importance weights (GHK), with reject sampling as fallback | The thesis's formula applies to exact values; a category is an interval |
 
+## Evaluation
+
+| ID | Gap | Decision | Basis |
+|---|---|---|---|
+| D-060 | How numeric columns are binned for mixed pairs and disclosure protection | Equal-width bins on the real range; synthetic values outside it go in the end bins. The docs give 10 bins but no method | Simple and stable. Out-of-range values shouldn't invent new categories |
+| D-061 | Privacy Audit thresholds | High risk: exact copies over 5 points above the holdout rate, or over 65% of rows closer to training than holdout. Medium: over 1 point, over 55%, nearest-neighbor ratio under half the holdout baseline, or attribute protection under 0.5 | Our own, from Platzer and Reutterer's expected 50% share. Tested on planted copies and fresh data. They're heuristics, and the report labels them as an empirical check |
+| D-062 | Table Structure score | Shared column names over all column names | The docs only say names should match |
+| D-063 | Disclosure estimate parameters | Rows per iteration and iteration count are caller-set; average over random subsamples | The docs recommend an estimate on large data but the pages read don't give its parameters |
+| D-064 | Quality report score when a property has nothing to score | Left out of the average | The docs drop pairs without strong patterns, which can leave none |
+
 ## HMA
 
 | ID | Gap | Decision | Basis |

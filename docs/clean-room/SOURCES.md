@@ -30,6 +30,18 @@ Everything read to define SynthRoute's behavior. Add to this file whenever a new
 - CorrelationSimilarity: https://docs.sdv.dev/sdmetrics/data-metrics/quality/correlationsimilarity.md
 - ContingencySimilarity: https://docs.sdv.dev/sdmetrics/data-metrics/quality/contingencysimilarity.md
 - Diagnostic report: https://docs.sdv.dev/sdmetrics/data-metrics/diagnostic
+- DisclosureProtection: https://docs.sdv.dev/sdmetrics/data-metrics/privacy/disclosureprotection
+- TVComplement: https://docs.sdv.dev/sdmetrics/data-metrics/quality/tvcomplement.md
+- CardinalityShapeSimilarity: https://docs.sdv.dev/sdmetrics/data-metrics/quality/cardinalityshapesimilarity.md
+- BoundaryAdherence: https://docs.sdv.dev/sdmetrics/data-metrics/diagnostic/boundaryadherence
+- CardinalityBoundaryAdherence: https://docs.sdv.dev/sdmetrics/data-metrics/diagnostic/cardinalityboundaryadherence
+- StatisticMSAS: https://docs.sdv.dev/sdmetrics/data-metrics/quality/statisticmsas.md
+- InterRowMSAS: https://docs.sdv.dev/sdmetrics/data-metrics/quality/interrowmsas.md
+- SequenceLengthSimilarity: https://docs.sdv.dev/sdmetrics/data-metrics/quality/sequencelengthsimilarity.md
+- MissingValueSimilarity: https://docs.sdv.dev/sdmetrics/data-metrics/quality/missingvaluesimilarity.md
+- RangeCoverage: https://docs.sdv.dev/sdmetrics/data-metrics/quality/rangecoverage.md
+- CategoryCoverage: https://docs.sdv.dev/sdmetrics/data-metrics/quality/categorycoverage.md
+- StatisticSimilarity: https://docs.sdv.dev/sdmetrics/data-metrics/quality/statisticsimilarity.md
 
 **Papers**
 - Xu, Skoularidou, Cuesta-Infante, Veeramachaneni. Modeling Tabular Data using Conditional GAN. NeurIPS 2019. https://arxiv.org/abs/1907.00503
