@@ -1,26 +1,72 @@
 # SynthRoute
 
-SynthRoute learns from real tables and generates realistic fake ones. It's a Rust library, a command line tool and a desktop app. It's an independent, clean-room implementation of the publicly documented behavior of [SDV](https://github.com/sdv-dev/sdv)'s Community features, plus new features of its own.
+**Make realistic fake copies of your data tables, on your own computer.**
 
-It's for personal or internal use. All crates have `publish = false`, and there's no open-source license.
+SynthRoute studies a table you give it, such as customers, orders, sensor readings or patient visits, and then generates new rows that look and behave like the real ones. The columns, the kinds of values, and the patterns between columns carry over. The people and records don't: the new rows are made up.
 
-## What it does
+Everything runs on your computer. SynthRoute has no networking code, so nothing is uploaded.
 
-| Data | Models |
+![The Generate screen, showing new rows made from a fictional bike rental table](docs/images/generate.png)
+
+## Who it's for
+
+Anyone who works with data and wants to use AI, but can't hand over the real records: data scientists, analysts, data engineers, researchers, and people who keep their work in spreadsheets and databases.
+
+## What you can do with it
+
+- **Use AI tools on realistic data.** Share synthetic rows with an AI assistant, a notebook or a model, instead of real customers or patients.
+- **Test and build with data that looks real.** Give developers, testers and demos data with the right shapes, ranges and edge cases.
+- **Share data across teams or with partners,** when the real data can't leave its home.
+- **Train and try out models** when access to the real data is slow or restricted.
+- **Make more of what's rare.** Ask for more examples of an uncommon category, and they keep that category's own patterns.
+
+## How it works
+
+You don't need to write code. The app walks you through it one step at a time, down its left side.
+
+**1. Add your data.** Drop in a CSV file or a SQLite database. SynthRoute works out what each column holds, and flags columns that look like personal data, such as emails, so they get fake values instead.
+
+![The Data screen, with an email column flagged as personal data](docs/images/data.png)
+
+**2. Check the schema and rules.** Confirm column types and keys. SynthRoute also suggests rules the data follows, such as "a trip ends after it starts", for you to accept.
+
+**3. Train a model.** Pick a model, or keep the default. Neural models show their progress as they learn.
+
+![The Train screen during training, with a live chart of the model's progress](docs/images/train.png)
+
+**4. Generate rows,** as many as you need. You can fix some values or change how often each category appears.
+
+**5. Check the result.** Every run gets a score for how closely the new rows match the real data, a check that they're valid, and a privacy check that looks for copied or memorized rows. Suggestions say what to try next.
+
+![The Evaluate screen, scoring the generated rows for quality, validity and privacy](docs/images/evaluate.png)
+
+**Not sure which model to use?** The Arena trains several on the same rows and ranks them, scoring each on rows it never saw.
+
+![The Arena screen in dark mode, ranking three models](docs/images/arena.png)
+
+Each run is recorded with its settings, so you can repeat it later and check that it makes exactly the same rows.
+
+## A word of caution
+
+Synthetic data lowers the risk of sharing data, but it doesn't remove it. A model can memorize real rows, especially from small tables or rare cases. SynthRoute's privacy check catches the common signs, and it's an empirical check of one dataset, not a guarantee. Look at its report before sharing generated data, and follow your organization's rules for sensitive information.
+
+## What's inside
+
+| Your data | Models |
 |---|---|
 | One table | Gaussian copula, TVAE, CTGAN, CopulaGAN |
-| Linked tables | HMA |
-| Sequences | PAR, with fixed details per sequence |
+| Linked tables, such as customers and their orders | HMA |
+| Sequences, such as readings over time | PAR |
 
 Around those models:
 
-- **Describe the data:** detect column types, set keys and links, and read or write SDV-style metadata JSON.
-- **Protect sensitive columns:** PII Radar flags them from their contents and names. They get fake values, optionally with a stable one-to-one mapping.
-- **Keep rules:** inequalities, ranges, fixed combinations, increments, one-hot groups and comparisons. Rule Finder suggests them from the data.
-- **Control the output:** set row counts, fix column values, or change category shares with Rebalance.
-- **Check the result:** quality and validity reports, column and pair charts, sequence scores, and a Privacy Audit with suggestions for what to try next.
+- **Personal data:** PII Radar flags sensitive columns from their contents and names. They get fake values, optionally with a stable one-to-one mapping so repeats survive.
+- **Rules:** inequalities, ranges, fixed combinations, increments, one-hot groups and comparisons. Rule Finder suggests them from the data.
+- **Control:** set row counts, fix column values, or change category shares with Rebalance.
+- **Checks:** quality and validity reports, column and pair charts, sequence scores, and the Privacy Audit.
+- **Records:** recipes that repeat a run, run history, and SQLite import and export.
 
-Features of its own: PII Radar, Rule Finder, Model Arena, Privacy Audit, Rebalance, Recipes and SQLite import and export.
+It's a Rust library, a command line tool and a desktop app. It's for personal or internal use: all crates have `publish = false`, and there's no open-source license.
 
 ## Build
 
@@ -38,13 +84,15 @@ cargo build --release
 cargo run --release -p synthroute-app
 ```
 
+To try it with nothing to hand, choose **Try it with sample data**, **Try linked tables** or **Try sequences** on the first screen. All of that data is fictional.
+
+![The first screen, with three fictional sample datasets to try](docs/images/home.png)
+
 To build a double-clickable app in `target/package`, signed for this Mac only:
 
 ```
 scripts/package-macos.sh
 ```
-
-The app guides you through **Data**, **Schema**, **Rules**, **Train**, **Generate** and **Evaluate**. To try it with nothing to hand, choose **Try it with sample data**, **Try linked tables** or **Try sequences** on the first screen. All of that data is fictional.
 
 Your data stays in its own files. The app's database holds only settings, schemas, rules and run history, and `SYNTHROUTE_DATA_DIR` sets where it's kept. Model files can contain values from your data, such as categories and ranges, and they aren't encrypted.
 
