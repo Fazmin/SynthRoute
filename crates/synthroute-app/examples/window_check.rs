@@ -20,9 +20,12 @@ use synthroute_app::{ModelChoice, Screen, SynthRouteApp, ThemeChoice};
 use synthroute_store::Store;
 
 /// Gives up if the whole walk takes longer than this.
-const TIME_LIMIT: Duration = Duration::from_secs(120);
+const TIME_LIMIT: Duration = Duration::from_secs(300);
 /// Frames to wait after a change before capturing, so layout has settled.
 const SETTLE_FRAMES: u32 = 12;
+/// Epochs for the neural models the arena compares: enough to give real results, few
+/// enough to keep the walk short.
+const ARENA_EPOCHS: usize = 40;
 /// Epochs to wait for before capturing the live chart, so it has a line to show.
 const LIVE_EPOCHS: usize = 12;
 /// A real frame has many colors. A blank or failed one has very few.
@@ -35,8 +38,15 @@ enum Step {
     Home,
     LoadSample,
     Data,
+    /// Runs Rule Finder and accepts what it suggests, as a careful user would.
+    FindRules,
+    AcceptRules,
     QuickStart,
     Evaluate,
+    Generate,
+    /// Compares models, which runs several trainings in the background.
+    StartArena,
+    ArenaResults,
     /// Starts a neural model, whose chart must repaint from a background thread.
     StartTraining,
     TrainingLive,
@@ -197,8 +207,28 @@ impl eframe::App for Walk {
             Step::Data => {
                 if !self.app.is_busy() && self.app.project.as_ref().is_some_and(|p| p.has_data()) {
                     self.queue_shots("data");
-                    self.advance(Step::QuickStart);
+                    self.advance(Step::FindRules);
                 }
+            }
+            Step::FindRules => {
+                self.app.find_rules();
+                self.advance(Step::AcceptRules);
+            }
+            Step::AcceptRules => {
+                let found = self
+                    .app
+                    .project
+                    .as_ref()
+                    .is_some_and(|project| !project.suggestions.is_empty());
+                if !found {
+                    self.fail(
+                        &ctx,
+                        "Rule Finder suggested nothing for the sample".to_string(),
+                    );
+                    return;
+                }
+                self.app.add_selected_suggestions();
+                self.advance(Step::QuickStart);
             }
             Step::QuickStart => {
                 self.app.quick_start();
@@ -213,6 +243,30 @@ impl eframe::App for Walk {
                         .is_some_and(|p| p.scores.is_some())
                 {
                     self.queue_shots("evaluate");
+                    self.advance(Step::Generate);
+                }
+            }
+            Step::Generate => {
+                self.app.screen = Screen::Generate;
+                self.queue_shots("generate");
+                self.advance(Step::StartArena);
+            }
+            Step::StartArena => {
+                if let Some(project) = self.app.project.as_mut() {
+                    project.arena.epochs = ARENA_EPOCHS;
+                }
+                self.app.screen = Screen::Arena;
+                self.app.run_arena();
+                self.advance(Step::ArenaResults);
+            }
+            Step::ArenaResults => {
+                if self
+                    .app
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.arena_report.is_some())
+                {
+                    self.queue_shots("arena");
                     self.advance(Step::StartTraining);
                 }
             }
@@ -304,7 +358,7 @@ fn main() -> ExitCode {
         .expect("no thread panics holding this")
         .clone();
     match result {
-        Ok(saved) if saved.len() == 8 => {
+        Ok(saved) if saved.len() == 12 => {
             for line in saved {
                 println!("{line}");
             }
@@ -313,7 +367,7 @@ fn main() -> ExitCode {
         }
         Ok(saved) => {
             eprintln!(
-                "the window closed early, with {} of 8 captures: {saved:?}",
+                "the window closed early, with {} of 12 captures: {saved:?}",
                 saved.len()
             );
             ExitCode::FAILURE
