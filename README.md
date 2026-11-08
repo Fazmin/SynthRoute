@@ -66,7 +66,7 @@ Around those models:
 - **Checks:** quality and validity reports, column and pair charts, sequence scores, and the Privacy Audit.
 - **Records:** recipes that repeat a run, run history, and SQLite import and export.
 
-It's a Rust library, a command line tool and a desktop app, built as an independent, clean-room implementation of the publicly documented behavior of [SDV](https://github.com/sdv-dev/sdv)'s Community features, plus features of its own. It isn't affiliated with SDV or DataCebo. It's for personal or internal use: all crates have `publish = false`, and there's no open-source license.
+It's a Rust library, a command line tool and a desktop app. It's for personal or internal use: all crates have `publish = false`, and there's no open-source license.
 
 ## Build
 
