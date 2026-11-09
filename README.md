@@ -183,4 +183,4 @@ No SDV source code was consulted, and SDV wasn't installed or run for comparison
 | `synthroute-store` | The app's database, and SQLite import and export (contains C) |
 | `synthroute-app` | Desktop app |
 
-Before each commit, run the checks listed in [CLAUDE.md](CLAUDE.md). Use `--release` for anything that trains a neural model.
+Before each commit use `--release` for anything that trains a neural model.
