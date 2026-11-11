@@ -6,7 +6,9 @@ Every library capability, where it appears in the app, and the test that covers 
 |---|---|---|
 | Load CSV files | Data | `moved_and_changed_files_are_reported_when_a_project_reopens` |
 | Sample datasets | Home, Data | `milestone_gate_the_whole_route_works_in_both_themes` |
-| Quick Start | Home | `quick_start_runs_the_route_and_lands_on_the_scores` |
+| Quick Start, adding Rule Finder's suggestions | Data | `quick_start_runs_the_route_and_lands_on_the_scores` |
+| Quick Start without suggested rules, a remembered choice | Data | `quick_start_can_leave_out_suggested_rules_and_remembers_the_choice` |
+| Quick Start never adds a rule twice | Data | `quick_start_adds_each_suggested_rule_once` |
 | Projects: open, rename, delete | Home | `projects_can_be_renamed_and_deleted_with_a_confirmation` |
 | Detect metadata | Data (runs on load) | `milestone_gate_the_whole_route_works_in_both_themes` |
 | PII Radar | Data | `milestone_gate_the_whole_route_works_in_both_themes` |

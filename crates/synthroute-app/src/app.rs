@@ -72,6 +72,8 @@ pub struct Settings {
     pub threads: usize,
     /// The seed a new project starts with.
     pub default_seed: u64,
+    /// Whether Quick Start adds the rules Rule Finder suggests before training.
+    pub quick_start_rules: bool,
 }
 
 /// A message shown above the current screen.
@@ -121,6 +123,10 @@ impl SynthRouteApp {
                 .setting("default_seed")?
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
+            quick_start_rules: store
+                .setting("quick_start_rules")?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(true),
         };
         let projects = store.projects()?;
         Ok(Self {
@@ -191,6 +197,12 @@ impl SynthRouteApp {
             .and_then(|()| {
                 self.store
                     .set_setting("default_seed", &self.settings.default_seed.to_string())
+            })
+            .and_then(|()| {
+                self.store.set_setting(
+                    "quick_start_rules",
+                    &self.settings.quick_start_rules.to_string(),
+                )
             });
         self.report(saved);
     }
@@ -552,7 +564,8 @@ impl SynthRouteApp {
     }
 
     /// Runs the rest of the route with sensible defaults: marks flagged personal data,
-    /// trains, generates as many rows as were trained on, and scores them.
+    /// adds Rule Finder's suggestions if settings ask and the model uses rules, trains,
+    /// generates as many rows as were trained on, and scores them.
     pub fn quick_start(&mut self) {
         if let Some(blocker) = self.training_blocker() {
             self.notify(Tone::Warn, blocker);
@@ -565,10 +578,18 @@ impl SynthRouteApp {
         let Some(name) = project.active_table_name() else {
             return;
         };
+        let find_rules = self.settings.quick_start_rules && project.train.model.uses_rules();
+        // Suggestions unticked on the Rules screen stay out.
+        let declined: Vec<Constraint> = project
+            .suggestions
+            .iter()
+            .filter(|row| row.table == name && !row.selected)
+            .map(|row| row.suggestion.rule.clone())
+            .collect();
         let data = project.dataset();
         let mut metadata = project.metadata.clone();
         let findings = project.findings.clone();
-        let rules = project.rules.clone();
+        let mut rules = project.rules.clone();
         let train = project.train.clone();
         let mut generate = project.generate.clone();
         let path = work::project_folder(&self.data_folder, project.id).join("model.srm");
@@ -583,6 +604,14 @@ impl SynthRouteApp {
                         work::apply_finding(&mut metadata, table, finding)?;
                     }
                 }
+                // After the findings, so rules never involve a column that gets fake values.
+                let added_rules = if find_rules {
+                    work::add_suggested_rules(
+                        &mut rules, &name, &data, &metadata, &declined, train.seed, job,
+                    )?
+                } else {
+                    0
+                };
                 let model = work::train_model(&name, &data, &metadata, &rules, &train, &path, job)?;
                 generate.rows = model.train_rows();
                 generate.scale = 1.0;
@@ -590,7 +619,9 @@ impl SynthRouteApp {
                 let scores = work::score(&model, &synthetic, job)?;
                 Ok(JobOutput::QuickStart {
                     metadata,
-                    model,
+                    rules,
+                    added_rules,
+                    model: Box::new(model),
                     synthetic,
                     scores: Box::new(scores),
                 })
@@ -844,21 +875,41 @@ impl SynthRouteApp {
             }
             JobOutput::QuickStart {
                 metadata,
+                rules,
+                added_rules,
                 model,
                 synthetic,
                 scores,
             } => {
                 project.metadata = metadata;
                 project.findings.clear();
+                project.rules = rules;
+                // A suggestion that's now a rule has nothing left to offer.
+                let current = &project.rules;
+                project.suggestions.retain(|row| {
+                    !current
+                        .get(&row.table)
+                        .is_some_and(|list| list.contains(&row.suggestion.rule))
+                });
                 project.check_schema();
                 project.generate.rows = model.train_rows();
                 project.generate.scale = 1.0;
-                project.model = Some(model);
+                project.model = Some(*model);
                 project.model_is_stale = false;
                 keep_synthetic(project, &data_folder, synthetic);
                 project.scores = Some(*scores);
                 self.screen = Screen::Evaluate;
-                self.notice = None;
+                self.notice = match added_rules {
+                    0 => None,
+                    1 => Some(Notice {
+                        tone: Tone::Note,
+                        text: "Quick start added 1 rule that Rule Finder suggested. You can review it on the Rules screen.".to_string(),
+                    }),
+                    n => Some(Notice {
+                        tone: Tone::Note,
+                        text: format!("Quick start added {n} rules that Rule Finder suggested. You can review them on the Rules screen."),
+                    }),
+                };
             }
         }
         self.save_project();

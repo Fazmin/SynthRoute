@@ -170,12 +170,37 @@ pub fn actions(app: &mut SynthRouteApp, ui: &mut Ui) {
     if primary_button(ui, "Next: review the schema", true).clicked() {
         app.screen = Screen::Schema;
     }
+    let rules_apply = app
+        .project
+        .as_ref()
+        .is_some_and(crate::state::Project::rules_apply);
+    let hover = if rules_apply && app.settings.quick_start_rules {
+        "Replace flagged personal data, add the rules Rule Finder suggests, train the chosen model, generate rows, and score them."
+    } else {
+        "Replace flagged personal data, train the chosen model, generate rows, and score them."
+    };
     if ui
         .add_enabled(!busy, egui::Button::new("Quick start"))
-        .on_hover_text("Replace flagged personal data, train a Gaussian copula, generate rows, and score them.")
+        .on_hover_text(hover)
         .clicked()
     {
         app.quick_start();
+    }
+    if rules_apply {
+        let mut use_rules = app.settings.quick_start_rules;
+        if ui
+            .add_enabled(
+                !busy,
+                egui::Checkbox::new(&mut use_rules, "Add suggested rules"),
+            )
+            .on_hover_text(
+                "Quick start runs Rule Finder first and adds the rules it suggests, so the new rows follow them. You can review them on the Rules screen afterwards.",
+            )
+            .changed()
+        {
+            app.settings.quick_start_rules = use_rules;
+            app.save_settings();
+        }
     }
     if ui
         .add_enabled(!busy, egui::Button::new("Remove this table"))

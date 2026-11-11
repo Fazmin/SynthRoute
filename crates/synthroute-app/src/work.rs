@@ -181,6 +181,35 @@ pub fn suggest_rules(
     )
 }
 
+/// Adds the rules Rule Finder suggests for a table, skipping any it already has and any
+/// in `declined`, and returns how many were added.
+pub fn add_suggested_rules(
+    rules: &mut BTreeMap<String, Vec<Constraint>>,
+    table_name: &str,
+    data: &Dataset,
+    metadata: &Metadata,
+    declined: &[Constraint],
+    seed: u64,
+    job: &Job,
+) -> Result<usize> {
+    let table = data
+        .get(table_name)
+        .ok_or_else(|| SynthError::UnknownTable(table_name.to_string()))?;
+    let found = suggest_rules(table, metadata.table(table_name)?, seed, job)?;
+    let existing = rules.entry(table_name.to_string()).or_default();
+    let before = existing.len();
+    for suggestion in found {
+        if !existing.contains(&suggestion.rule) && !declined.contains(&suggestion.rule) {
+            existing.push(suggestion.rule);
+        }
+    }
+    let added = existing.len() - before;
+    if existing.is_empty() {
+        rules.remove(table_name);
+    }
+    Ok(added)
+}
+
 fn make_parent_folder(path: &Path) -> Result<()> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)

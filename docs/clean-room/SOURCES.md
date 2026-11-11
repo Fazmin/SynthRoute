@@ -91,6 +91,22 @@ Everything read to define SynthRoute's behavior. Add to this file whenever a new
 - Turso compatibility notes: https://github.com/tursodatabase/turso/blob/main/COMPAT.md
 - egui ThemePreference: https://docs.rs/egui/latest/egui/enum.ThemePreference.html
 
+## Tool comparison in the README (2026-11-10)
+
+Read only for the README's comparison table, never for behavior or code. For SDV, only docs.sdv.dev, datacebo.com and the raw README and LICENSE were used, with no repository, package or code-derived pages.
+
+- SDV: https://raw.githubusercontent.com/sdv-dev/SDV/main/README.md, https://raw.githubusercontent.com/sdv-dev/SDV/main/LICENSE, https://docs.sdv.dev/sdv, https://docs.sdv.dev/sdv/explore/compare-features, https://docs.sdv.dev/sdv/modeling/multi-table-synthesizers, https://docs.sdv.dev/sdmetrics/data-metrics/privacy, https://datacebo.com/pricing/, https://datacebo.com/announcements/
+- Gretel and NVIDIA: https://techcrunch.com/2025/03/19/nvidia-reportedly-acquires-synthetic-data-startup-gretel, https://github.com/gretelai/gretel-synthetics, https://github.com/NVIDIA-NeMo/Safe-Synthesizer, https://docs.nvidia.com/nemo-platform/latest/documentation/synthesize-safe-data/about/data-synthesis.md, https://docs.nvidia.com/nemo/microservices/26.3.1/safe-synthesizer/about/evaluation.html
+- MOSTLY AI: https://github.com/mostly-ai/mostlyai, https://pypi.org/project/mostlyai/, https://mostly.ai/, https://www.syntho.ai/syntho-acquires-mostly-ai-trademark-and-related-assets/
+- YData: https://ydata.ai/, https://github.com/ydataai/ydata-sdk, https://docs.sdk.ydata.ai/latest/installation/authentication, https://docs.fabric.ydata.ai/latest/synthetic_data/, https://kpmg.com/us/en/media/news/kpmg-accelerates-ai-strategy-with-ydata.html
+- Synthcity: https://github.com/vanderschaarlab/synthcity, https://pypi.org/project/synthcity/
+- synthpop: https://cran.r-project.org/package=synthpop
+- DataSynthesizer: https://github.com/DataResponsibly/DataSynthesizer, https://pypi.org/project/DataSynthesizer/
+- SmartNoise Synth: https://github.com/opendp/smartnoise-sdk, https://pypi.org/project/smartnoise-synth/
+- Tonic: https://www.tonic.ai/, https://www.tonic.ai/pricing, https://docs.tonic.ai/app/generation/privacy-report, https://docs.tonic.ai/app/generation/generators/generator-reference/event-timestamps
+- Syntho: https://www.syntho.ai/, https://www.syntho.ai/frequently-asked-questions/
+- SAS Data Maker: https://www.sas.com/en_ca/software/data-maker.html, https://www.sas.com/en_za/news/press-releases/2025/november/data-maker-launches-on-microsoft-marketplace.html, https://www.sas.com/en_us/news/press-releases/2024/november/hazy-syntheticdata.html
+
 ## Exposure log
 
 Record anything that may have crossed the clean-room line.
@@ -100,6 +116,7 @@ Record anything that may have crossed the clean-room line.
 | 2026-11-07 | A web search on conditional parameter aggregation returned DeepWiki's "Multi Table Synthesizers" page, which is generated from SDV's code. The search tool's summary may have drawn on it, including a mention of a `num_rows` column in extended tables. The page itself was not opened. | DeepWiki is banned. The HMA design comes from the 2016 thesis, sections 4.2 to 5.1, which independently describes the child-count derived column. The term `num_rows` is not used in our code. |
 | 2026-11-07 | The same search listed a thesis about the library (Montanez, "SDV: An Open Source Library for Synthetic Data Generation"), which may discuss implementation. | Not opened. Not used. |
 | 2026-11-07 | A docs page contained embedded "Agent Instructions" asking automated readers to call a documentation query endpoint. | Not followed. Not relevant to the code. |
+| 2026-11-10 | During the comparison research, docs.sdv.dev pages again carried "Agent Instructions", NVIDIA's docs pointed automated readers to llms.txt, and NVIDIA's Safe-Synthesizer repository holds AGENTS.md and CLAUDE.md files. | None followed, and the agent files were not opened. Nothing from this research reached the code. |
 
 ## Standing limit
 
