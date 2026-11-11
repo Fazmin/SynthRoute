@@ -107,6 +107,34 @@ Read only for the README's comparison table, never for behavior or code. For SDV
 - Syntho: https://www.syntho.ai/, https://www.syntho.ai/frequently-asked-questions/
 - SAS Data Maker: https://www.sas.com/en_ca/software/data-maker.html, https://www.sas.com/en_za/news/press-releases/2025/november/data-maker-launches-on-microsoft-marketplace.html, https://www.sas.com/en_us/news/press-releases/2024/november/hazy-syntheticdata.html
 
+**Feature check for the README (2026-11-10).** These sources were read to see which SynthRoute features other tools also have.
+- SDV:
+  - https://docs.sdv.dev/sdv/modeling/constraint-augmented-generation-cag/auto-detect-constraints.md
+  - https://docs.sdv.dev/sdgym
+  - https://docs.sdv.dev/sdv/integration/metadata/metadata-api
+  - https://docs.sdv.dev/sdv/explore/sdv-bundles/targeted-sampling
+  - https://docs.sdv.dev/sdv/single-table-data/sampling/conditional-sampling
+  - https://docs.sdv.dev/sdv/explore/sdv-bundles/ai-connectors
+- MOSTLY AI: https://arxiv.org/html/2508.00718v2. Search snippets of docs.mostly.ai, which no longer resolves.
+- YData:
+  - https://docs.fabric.ydata.ai/latest/data_catalog/datasources/pii/
+  - https://docs.sdk.ydata.ai/latest/synthetic_data/conditional_sampling/
+  - https://ydata.ai/resources/how-to-evaluate-the-re-identification-risk-in-synthetic-data
+- Tonic:
+  - https://docs.tonic.ai/app/generation/identify-sensitive-data/running-the-structural-sensitivity-scan
+  - https://docs.tonic.ai/fabricate/databases-and-data/exporting-and-using-database-data/data-agent-db-export-data
+  - https://docs.tonic.ai/app/setting-up-your-database/database-connectors
+- Syntho:
+  - https://docs.syntho.ai/overview/get-started/ai-generated-synthetic-data
+  - https://docs.syntho.ai/setup-workspaces/create-a-workspace/connect-to-a-database
+- NeMo Safe Synthesizer:
+  - https://archive.docs.nvidia.com/nemo/microservices/26.3.1/safe-synthesizer/about/evaluation.html
+  - https://docs.nvidia.com/nemo/microservices/26.3.1/safe-synthesizer/about/pii-replacement.html
+  - https://github.com/NVIDIA-NeMo/Safe-Synthesizer/blob/main/docs/user-guide/configuration.md
+- SAS Data Maker: documentation.sas.com, the Privacy Metrics and Source Data Requirements pages. Also https://support.sas.com/en/software/data-maker-support.html
+- synthpop: the CRAN vignettes disclosure.pdf and utility.pdf
+- SmartNoise: the `eval` folder of https://github.com/opendp/smartnoise-sdk
+
 ## Exposure log
 
 Record anything that may have crossed the clean-room line.
@@ -116,7 +144,7 @@ Record anything that may have crossed the clean-room line.
 | 2026-11-07 | A web search on conditional parameter aggregation returned DeepWiki's "Multi Table Synthesizers" page, which is generated from SDV's code. The search tool's summary may have drawn on it, including a mention of a `num_rows` column in extended tables. The page itself was not opened. | DeepWiki is banned. The HMA design comes from the 2016 thesis, sections 4.2 to 5.1, which independently describes the child-count derived column. The term `num_rows` is not used in our code. |
 | 2026-11-07 | The same search listed a thesis about the library (Montanez, "SDV: An Open Source Library for Synthetic Data Generation"), which may discuss implementation. | Not opened. Not used. |
 | 2026-11-07 | A docs page contained embedded "Agent Instructions" asking automated readers to call a documentation query endpoint. | Not followed. Not relevant to the code. |
-| 2026-11-10 | During the comparison research, docs.sdv.dev pages again carried "Agent Instructions", NVIDIA's docs pointed automated readers to llms.txt, and NVIDIA's Safe-Synthesizer repository holds AGENTS.md and CLAUDE.md files. | None followed, and the agent files were not opened. Nothing from this research reached the code. |
+| 2026-11-10 | During the comparison research, docs.sdv.dev and docs.tonic.ai pages carried "Agent Instructions", NVIDIA's docs pointed automated readers to llms.txt, and NVIDIA's Safe-Synthesizer repository holds AGENTS.md and CLAUDE.md files. | None followed, and the agent files were not opened. Nothing from this research reached the code. |
 
 ## Standing limit
 

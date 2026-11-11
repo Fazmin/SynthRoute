@@ -69,6 +69,22 @@ Measured on the same machine with 100,000 synthetic rows and 20 columns, at 300 
 
 Beyond about 4 threads, more threads don't help. Wider tables take longer, since a table's categories and modes set the network's width.
 
+## Size, startup and memory
+
+Measured on 10 November 2026 on the same machine, with release builds and all 32,561 rows of UCI Adult. These are wall-clock times for one run each, using the command line.
+
+| What | Result |
+|---|---|
+| Desktop app | One 24.5 MB program, with nothing else to install |
+| Command line | One 9.5 MB program |
+| Command line startup | 3 ms, the median of 20 runs of `synthroute --help` |
+| Gaussian copula: train | 0.14 s, peak memory 95 MB, including reading the CSV |
+| Gaussian copula: generate 100,000 rows | 0.22 s, peak memory 207 MB, including writing the CSV |
+| TVAE: train 10 epochs | 3.3 s, peak memory 191 MB |
+| CTGAN: train 10 epochs | 12.4 s, peak memory 634 MB |
+
+Neural models' memory doesn't grow with epochs, so these peaks hold for full-length training too. Full-length training times are in the tables above.
+
 ## Run it yourself
 
 ```

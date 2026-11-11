@@ -106,6 +106,43 @@ Most free tools for synthetic tables are Python or R libraries, so you need to w
 | [Syntho](https://www.syntho.ai/) | Platform | Yes, on your servers | Yes | Yes | Yes | Yes | Not stated | Paid |
 | [SAS Data Maker](https://www.sas.com/en_ca/software/data-maker.html), formerly Hazy | Azure app | Partly, in your own Azure account | Yes | Yes | Yes | Yes | Yes | Paid |
 
+### What only SynthRoute does
+
+None of the other tools in the table documents these, as of 10 November 2026. Commercial tools may have more behind a sign-in.
+
+| Only in SynthRoute | The nearest we found elsewhere |
+|---|---|
+| **A desktop app that works offline** on a laptop, with no Python, server, cloud account or GPU | None. The others are code libraries or server and cloud platforms, or need a data-center GPU |
+| **The same rows at any thread count:** the same data, settings and seed give identical rows | Seeds, with no promise about threads |
+| **Model Arena:** trains several models, scores each on rows it never saw, and recommends one | Synthcity, and SDV's separate SDGym library, compare models without recommending one |
+| **Recipes that check themselves:** rerun a saved run and confirm it made exactly the same rows | MOSTLY AI and NeMo Safe Synthesizer save settings, without checking the output |
+| **Next-step tips** that name the weakest columns and pairs, and say what to try | NeMo Safe Synthesizer gives general recommendations, and synthpop shows where the data differ |
+| **SQLite import and export** that keep the keys and links between tables | Tonic Fabricate exports to SQLite |
+| **A live training chart,** with cancel at any time | MOSTLY AI's platform shows progress, with cancel |
+
+**Not unique, but all in one place.** Rule Finder, PII Radar, the Privacy Audit and Rebalance each have a counterpart in another tool, often a paid one:
+- Rule detection is in SDV Enterprise.
+- Scanning values for personal data is in Tonic, Syntho and NeMo Safe Synthesizer.
+- Privacy checks against held-out rows are in SDV and several platforms.
+- Rebalancing is in MOSTLY AI, YData and SDV Enterprise.
+
+SynthRoute has all four in one app on your computer.
+
+### Speed and size
+
+These were measured on an Apple M4 Pro laptop, on the CPU, with the 32,561 rows of the public UCI Adult census data. The other tools weren't run on the same machine, so these aren't head-to-head numbers. Details are in [docs/benchmarks.md](docs/benchmarks.md).
+
+| What | Result |
+|---|---|
+| Install | One 25 MB app, with no Python, runtime or GPU drivers to install |
+| Startup | The command line starts in 3 ms |
+| Gaussian copula | Trains in 0.14 s, and makes 100,000 rows in 0.22 s |
+| CTGAN, the slowest model | About 4.5 minutes for 300 epochs on 26,049 rows |
+| Memory | Under 210 MB for the Gaussian copula, and 634 MB for CTGAN |
+| Repeatability | Identical rows on every rerun with the same build and CPU, at any thread count |
+
+### Notes
+
 Checked on 10 November 2026, from each tool's website, docs and license, and from news reports. Products change, so check a tool's own site before you rely on this.
 
 - **Recent changes:** NVIDIA bought Gretel in 2025, and Gretel's cloud service has given way to NeMo Safe Synthesizer. KPMG agreed to buy YData's technology in October 2025. Syntho bought the MOSTLY AI brand in June 2026, and it isn't clear what that means for the MOSTLY AI platform, so only the open-source SDK is listed. Synthcity hasn't had a release since May 2025.
