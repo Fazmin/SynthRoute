@@ -40,6 +40,8 @@ You don't need to write code. The app walks you through it one step at a time, d
 
 ![The Evaluate screen, scoring the generated rows for quality, validity and privacy](docs/images/evaluate.png)
 
+**In a hurry?** Quick start, on the Data screen, runs every step with sensible defaults and ends on the scores. It adds the rules Rule Finder suggests too, unless you untick that.
+
 **Not sure which model to use?** The Arena trains several on the same rows and ranks them, scoring each on rows it never saw.
 
 ![The Arena screen in dark mode, ranking three models](docs/images/arena.png)
@@ -51,6 +53,7 @@ Each run is recorded with its settings, so you can repeat it later and check tha
 ### Made for this app
 
 - **Point-and-click app:** walk through each step on screen, with no code to write. Light and dark themes.
+- **Quick start:** one click runs every step with sensible defaults: fake values for personal data, the suggested rules, training, new rows and a score. You can leave the rules out.
 - **PII Radar:** spots personal data by reading the values themselves, such as emails, phone numbers, card numbers, bank and social security numbers, addresses, locations and names, and offers to swap them for fake ones.
 - **Rule Finder:** finds rules your data always follows, like "a trip ends after it starts", double-checks them, and suggests them for you to accept.
 - **Model Arena:** trains several models on the same data, scores each on rows it never saw, and tells you which fits best and why.
@@ -82,6 +85,31 @@ Each run is recorded with its settings, so you can repeat it later and check tha
 - **Saved projects:** reopen your data, settings, model and results later.
 - **Exports:** save fake data as CSV or SQLite, and save models, reports and metadata files.
 - **Command line and Rust library:** do everything from scripts, or build it into your own software.
+
+## How it compares
+
+Most free tools for synthetic tables are Python or R libraries, so you need to write code. The ones with a point-and-click app are mostly paid platforms that run on servers. SynthRoute is a desktop app for single tables, linked tables and sequences that runs on a laptop, with no Python, server, cloud account or GPU.
+
+| Tool | What it is | Runs on your own machines | No-code app | Linked tables | Sequences | Privacy checks | Differential privacy | License and price |
+|---|---|---|---|---|---|---|---|---|
+| **SynthRoute** | Desktop app, command line and Rust library | Yes, offline | Yes | Yes | Yes | Yes | No | Personal or internal use, not open source |
+| [SDV Community](https://docs.sdv.dev/sdv) | Python library | Yes | No | Yes, a few tables | Yes | Yes | No | Free, source-available (BSL 1.1) |
+| [SDV Enterprise](https://datacebo.com/pricing/) | Python library | Yes | No | Yes | Yes | Yes | Paid add-on | Paid |
+| [MOSTLY AI Synthetic Data SDK](https://github.com/mostly-ai/mostlyai) | Python library | Yes | No | Yes | Yes | Yes | Yes | Free, open source (Apache 2.0) |
+| [Synthcity](https://github.com/vanderschaarlab/synthcity) | Python library | Yes | No | No | Yes | Yes | Yes | Free, open source (Apache 2.0) |
+| [synthpop](https://cran.r-project.org/package=synthpop) | R package | Yes | No | No | No | Yes | No | Free, open source (GPL) |
+| [DataSynthesizer](https://github.com/DataResponsibly/DataSynthesizer) | Python library | Yes | Partly, a separate web app | No | No | No | Yes | Free, open source (MIT) |
+| [SmartNoise Synth](https://github.com/opendp/smartnoise-sdk) | Python library | Yes | No | No | No | No | Yes | Free, open source (MIT) |
+| [NVIDIA NeMo Safe Synthesizer](https://github.com/NVIDIA-NeMo/Safe-Synthesizer) | Python tool that replaces Gretel | Yes, with a data-center NVIDIA GPU | No | Not stated | Partly | Yes | Yes | Free, open source (Apache 2.0), early release |
+| [YData Fabric](https://ydata.ai/) | Platform | Yes, on your servers or cloud | Yes | Yes | Yes | Yes | Not stated | Paid |
+| [Tonic](https://www.tonic.ai/) (Structural, Fabricate) | Web platform | Only on the self-hosted paid plan | Yes | Yes | Partly | Yes | Some generators | Paid, with a free tier |
+| [Syntho](https://www.syntho.ai/) | Platform | Yes, on your servers | Yes | Yes | Yes | Yes | Not stated | Paid |
+| [SAS Data Maker](https://www.sas.com/en_ca/software/data-maker.html), formerly Hazy | Azure app | Partly, in your own Azure account | Yes | Yes | Yes | Yes | Yes | Paid |
+
+Checked on 10 November 2026, from each tool's website, docs and license, and from news reports. Products change, so check a tool's own site before you rely on this.
+
+- **Recent changes:** NVIDIA bought Gretel in 2025, and Gretel's cloud service has given way to NeMo Safe Synthesizer. KPMG agreed to buy YData's technology in October 2025. Syntho bought the MOSTLY AI brand in June 2026, and it isn't clear what that means for the MOSTLY AI platform, so only the open-source SDK is listed. Synthcity hasn't had a release since May 2025.
+- **Where SynthRoute is behind:** it has no differential privacy, a mathematical privacy guarantee that several others offer. It trains on the CPU only, so neural models on large tables are slow. It's a new project, tested only on macOS, without the track record of the established tools.
 
 ## A word of caution
 
@@ -159,16 +187,6 @@ synthroute export-sqlite tables/ --metadata tables/metadata.json --output new.sq
 ## Pure Rust
 
 The library and CLI contain no C, C++, BLAS, libtorch or Python. Neural models run on a small reverse-mode autodiff engine in `synthroute-nn`, on the CPU. The one exception is `rusqlite`'s bundled SQLite, confined to `synthroute-store` and `synthroute-app`, and to the CLI's off-by-default `sqlite` feature. `scripts/check-purity.sh` enforces this by inspecting the dependency graph.
-
-## Clean-room process
-
-No SDV source code was consulted, and SDV wasn't installed or run for comparison. Requirements come from SDV's public docs and the academic papers, in our own words, and each open choice has an independent basis, usually a measured experiment. The records are in [docs/clean-room/](docs/clean-room/):
-
-- [SPEC.md](docs/clean-room/SPEC.md): requirements, with citations
-- [DECISIONS.md](docs/clean-room/DECISIONS.md): every choice the sources leave open, and why
-- [SOURCES.md](docs/clean-room/SOURCES.md): everything consulted
-
-**This is process control, not a provable wall.** A formal clean room separates its specification and implementation teams, and here an AI model did both. Public SDV code may have been in that model's training data, which can't be ruled out. A clean room also addresses copyright, not patents. If this is ever sold or hosted, have a lawyer review the record and run a patent search first.
 
 ## Layout
 

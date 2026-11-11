@@ -133,6 +133,18 @@ impl ModelChoice {
         }
     }
 
+    /// True for the models that follow a table's rules. Linked tables and sequences
+    /// don't use them.
+    pub fn uses_rules(self) -> bool {
+        matches!(
+            self,
+            ModelChoice::GaussianCopula
+                | ModelChoice::Tvae
+                | ModelChoice::Ctgan
+                | ModelChoice::CopulaGan
+        )
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             ModelChoice::GaussianCopula => "Gaussian copula",
@@ -824,7 +836,6 @@ impl Project {
         self.rules.values().map(Vec::len).sum()
     }
 
-    /// Keeps the chosen model in step with the number of tables.
     /// The models that fit this project's tables and schema.
     pub fn available_models(&self) -> &'static [ModelChoice] {
         let sequential = self
@@ -845,6 +856,15 @@ impl Project {
         }
     }
 
+    /// True when the models this project can train follow rules: one table, without
+    /// sequences.
+    pub fn rules_apply(&self) -> bool {
+        self.available_models()
+            .iter()
+            .any(|model| model.uses_rules())
+    }
+
+    /// Keeps the chosen model in step with the number of tables.
     pub fn settle_model_choice(&mut self) {
         let available = self.available_models();
         if !available.contains(&self.train.model) {

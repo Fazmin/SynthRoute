@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{ColorImage, ScreenshotCallback, ViewportCommand};
+use synthroute_app::widgets::Tone;
 use synthroute_app::{ModelChoice, Screen, SynthRouteApp, ThemeChoice};
 use synthroute_store::Store;
 
@@ -38,9 +39,7 @@ enum Step {
     Home,
     LoadSample,
     Data,
-    /// Runs Rule Finder and accepts what it suggests, as a careful user would.
-    FindRules,
-    AcceptRules,
+    /// Runs the whole route. By default it adds the rules Rule Finder suggests.
     QuickStart,
     Evaluate,
     Generate,
@@ -173,10 +172,12 @@ impl eframe::App for Walk {
             self.fail(&ctx, reason);
             return;
         }
-        // Cancelling on purpose reports a note, and that isn't a problem.
+        // Notes, such as rules Quick Start added, aren't problems. Nor is a warning from
+        // cancelling on purpose.
         if self.step != Step::StopTraining
             && self.step != Step::Finished
             && let Some(notice) = self.app.notice.clone()
+            && matches!(notice.tone, Tone::Warn | Tone::Bad)
         {
             self.fail(
                 &ctx,
@@ -207,28 +208,8 @@ impl eframe::App for Walk {
             Step::Data => {
                 if !self.app.is_busy() && self.app.project.as_ref().is_some_and(|p| p.has_data()) {
                     self.queue_shots("data");
-                    self.advance(Step::FindRules);
+                    self.advance(Step::QuickStart);
                 }
-            }
-            Step::FindRules => {
-                self.app.find_rules();
-                self.advance(Step::AcceptRules);
-            }
-            Step::AcceptRules => {
-                let found = self
-                    .app
-                    .project
-                    .as_ref()
-                    .is_some_and(|project| !project.suggestions.is_empty());
-                if !found {
-                    self.fail(
-                        &ctx,
-                        "Rule Finder suggested nothing for the sample".to_string(),
-                    );
-                    return;
-                }
-                self.app.add_selected_suggestions();
-                self.advance(Step::QuickStart);
             }
             Step::QuickStart => {
                 self.app.quick_start();
@@ -242,6 +223,18 @@ impl eframe::App for Walk {
                         .as_ref()
                         .is_some_and(|p| p.scores.is_some())
                 {
+                    if self
+                        .app
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| p.rule_count() == 0)
+                    {
+                        self.fail(
+                            &ctx,
+                            "Quick start added no rules for the sample".to_string(),
+                        );
+                        return;
+                    }
                     self.queue_shots("evaluate");
                     self.advance(Step::Generate);
                 }

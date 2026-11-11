@@ -187,13 +187,31 @@ fn quick_start_runs_the_route_and_lands_on_the_scores() {
     wait_for_work(&mut harness);
     click(&mut harness, "Quick start");
     wait_for_work(&mut harness);
-    notice_is_clear(&harness);
     let app = harness.state();
     assert_eq!(app.screen, Screen::Evaluate);
     let project = app.project.as_ref().unwrap();
     assert!(project.scores.is_some());
-    // Quick start accepted PII Radar's finding, so no real email can reach the output.
+    // By default, Quick start adds what Rule Finder suggests, says so, and the new rows
+    // follow every rule.
+    let rules = project.rules["bike_rentals"].clone();
+    assert!(!rules.is_empty(), "the sample has rules to find");
+    let notice = app.notice.as_ref().expect("a note about the added rules");
+    assert!(
+        notice.text.contains(&format!("added {} rule", rules.len())),
+        "{}",
+        notice.text
+    );
+    let meta = project.metadata.table("bike_rentals").unwrap();
+    let real = project.tables["bike_rentals"].table.conform(meta).unwrap();
+    let custom = synthroute::constraints::CustomRegistry::new();
+    let (fitted, _, _) =
+        synthroute::constraints::ConstraintSet::fit(&rules, &real, meta, &custom).unwrap();
     let synthetic = project.synthetic.as_ref().unwrap();
+    let valid = fitted
+        .is_valid(&synthetic["bike_rentals"], &custom)
+        .unwrap();
+    assert!(valid.iter().all(|ok| *ok), "every row follows the rules");
+    // Quick start accepted PII Radar's finding, so no real email can reach the output.
     let emails = synthetic["bike_rentals"]
         .column("rider_email")
         .unwrap()
@@ -204,6 +222,78 @@ fn quick_start_runs_the_route_and_lands_on_the_scores() {
             .iter()
             .flatten()
             .all(|email| !email.ends_with("@bikes.example"))
+    );
+}
+
+#[test]
+fn quick_start_can_leave_out_suggested_rules_and_remembers_the_choice() {
+    let folder = clean_folder("quick-no-rules");
+    {
+        let mut harness = harness_for(new_app(&folder));
+        settle(&mut harness);
+        click(&mut harness, "Try it with sample data");
+        wait_for_work(&mut harness);
+        assert!(harness.state().settings.quick_start_rules, "on by default");
+        click(&mut harness, "Add suggested rules");
+        assert!(!harness.state().settings.quick_start_rules);
+        click(&mut harness, "Quick start");
+        wait_for_work(&mut harness);
+        notice_is_clear(&harness);
+        let project = harness.state().project.as_ref().unwrap();
+        assert!(project.scores.is_some());
+        assert_eq!(project.rule_count(), 0);
+    }
+    assert!(!new_app(&folder).settings.quick_start_rules);
+}
+
+#[test]
+fn quick_start_adds_each_suggested_rule_once() {
+    let folder = clean_folder("quick-rules-once");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try it with sample data");
+    wait_for_work(&mut harness);
+    harness.state_mut().find_rules();
+    wait_for_work(&mut harness);
+    harness.state_mut().add_selected_suggestions();
+    let accepted = harness.state().project.as_ref().unwrap().rules.clone();
+    assert!(!accepted.is_empty());
+    // A second search offers the same rules again. Quick start mustn't add them twice,
+    // and clears the offers it covers.
+    harness.state_mut().find_rules();
+    wait_for_work(&mut harness);
+    click(&mut harness, "Quick start");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    let project = harness.state().project.as_ref().unwrap();
+    assert_eq!(project.rules, accepted);
+    assert!(project.suggestions.is_empty(), "{:?}", project.suggestions);
+}
+
+#[test]
+fn quick_start_skips_suggestions_the_user_unticked() {
+    let folder = clean_folder("quick-rules-declined");
+    let mut harness = harness_for(new_app(&folder));
+    settle(&mut harness);
+    click(&mut harness, "Try it with sample data");
+    wait_for_work(&mut harness);
+    harness.state_mut().find_rules();
+    wait_for_work(&mut harness);
+    let project = harness.state_mut().project.as_mut().unwrap();
+    assert!(!project.suggestions.is_empty());
+    for row in &mut project.suggestions {
+        row.selected = false;
+    }
+    let declined = project.suggestions.len();
+    click(&mut harness, "Quick start");
+    wait_for_work(&mut harness);
+    notice_is_clear(&harness);
+    let project = harness.state().project.as_ref().unwrap();
+    assert_eq!(project.rule_count(), 0);
+    assert_eq!(
+        project.suggestions.len(),
+        declined,
+        "still on offer, unticked"
     );
 }
 

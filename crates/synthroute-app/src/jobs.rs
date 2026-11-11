@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, TryRecvError, unbounded};
 use synthroute::arena::ArenaReport;
-use synthroute::{Dataset, Metadata, Result, RuleSuggestion, SynthError};
+use synthroute::{Constraint, Dataset, Metadata, Result, RuleSuggestion, SynthError};
 use synthroute_core::pii_radar::PiiFinding;
 use synthroute_core::{Job, JobEvent};
 
@@ -42,7 +42,11 @@ pub enum JobOutput {
     /// The whole route at once.
     QuickStart {
         metadata: Metadata,
-        model: TrainedModel,
+        /// Every table's rules, including any Quick Start added.
+        rules: BTreeMap<String, Vec<Constraint>>,
+        /// How many of Rule Finder's suggestions Quick Start added.
+        added_rules: usize,
+        model: Box<TrainedModel>,
         synthetic: Dataset,
         scores: Box<Scores>,
     },
@@ -194,11 +198,20 @@ pub fn output_summary(output: &JobOutput) -> String {
             Some(false) => "Ran again: different rows".to_string(),
             None => "Ran again".to_string(),
         },
-        JobOutput::QuickStart { scores, .. } => {
-            format!(
+        JobOutput::QuickStart {
+            scores,
+            added_rules,
+            ..
+        } => {
+            let quality = format!(
                 "Quick start: quality {:.1}%",
                 scores.quality.overall * 100.0
-            )
+            );
+            match added_rules {
+                0 => quality,
+                1 => format!("{quality}, added 1 rule"),
+                n => format!("{quality}, added {n} rules"),
+            }
         }
     }
 }
