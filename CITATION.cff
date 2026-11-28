@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "SynthRoute: Local Synthetic Tabular Data Generation"
+message: "If you use SynthRoute in your research, benchmarks, or software, please cite it using this metadata."
+type: software
+authors:
+  - family-names: Nizam
+    given-names: Fazmin
+repository-code: "https://github.com/Fazmin/SynthDataRoute"
+url: "https://github.com/Fazmin/SynthDataRoute"
+license: Apache-2.0
+version: 0.1.0
+date-released: "2026-11-28"
+keywords:
+  - synthetic-data
+  - tabular-data
+  - privacy
+  - rust
+  - machine-learning
+  - copula
+  - gan
+  - vae

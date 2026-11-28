@@ -2,7 +2,9 @@
 
 **Make realistic fake copies of your data tables, on your own computer.**
 
-SynthRoute studies a table you give it, such as customers, orders, sensor readings or patient visits, and then generates new rows that look and behave like the real ones. The columns, the kinds of values, and the patterns between columns carry over. The people and records don't: the new rows are made up.
+In the AI era, teams and individuals want to use the full capabilities of modern AI models and assistants on their data, to explore tables, write queries, build pipelines and train models, without compromising sensitive data. Real customer, financial or patient records often can't be pasted into a prompt, shared with an assistant or sent to an external model.
+
+SynthRoute bridges that gap. It studies a table you give it, such as customers, orders, sensor readings or patient visits, and then generates new rows that look and behave like the real ones. The columns, the kinds of values, and the patterns between columns carry over. The people and records don't: the new rows are made up, so you can put AI models to work on realistic data while keeping sensitive records private.
 
 Everything runs on your computer. SynthRoute has no networking code, so nothing is uploaded.
 
@@ -92,7 +94,7 @@ Most free tools for synthetic tables are Python or R libraries, so you need to w
 
 | Tool | What it is | Runs on your own machines | No-code app | Linked tables | Sequences | Privacy checks | Differential privacy | License and price |
 |---|---|---|---|---|---|---|---|---|
-| **SynthRoute** | Desktop app, command line and Rust library | Yes, offline | Yes | Yes | Yes | Yes | No | Personal or internal use, not open source |
+| **SynthRoute** | Desktop app, command line and Rust library | Yes, offline | Yes | Yes | Yes | Yes | No | Free, open source (Apache 2.0) |
 | [SDV Community](https://docs.sdv.dev/sdv) | Python library | Yes | No | Yes, a few tables | Yes | Yes | No | Free, source-available (BSL 1.1) |
 | [SDV Enterprise](https://datacebo.com/pricing/) | Python library | Yes | No | Yes | Yes | Yes | Paid add-on | Paid |
 | [MOSTLY AI Synthetic Data SDK](https://github.com/mostly-ai/mostlyai) | Python library | Yes | No | Yes | Yes | Yes | Yes | Free, open source (Apache 2.0) |
@@ -151,8 +153,6 @@ Checked on 10 November 2026, from each tool's website, docs and license, and fro
 ## A word of caution
 
 Synthetic data lowers the risk of sharing data, but it doesn't remove it. A model can memorize real rows, especially from small tables or rare cases. SynthRoute's privacy check catches the common signs, and it's an empirical check of one dataset, not a guarantee. Look at its report before sharing generated data, and follow your organization's rules for sensitive information.
-
-It's a Rust library, a command line tool and a desktop app. It's for personal or internal use: all crates have `publish = false`, and there's no open-source license.
 
 ## Build
 
@@ -239,3 +239,30 @@ The library and CLI contain no C, C++, BLAS, libtorch or Python. Neural models r
 | `synthroute-app` | Desktop app |
 
 Before each commit use `--release` for anything that trains a neural model.
+
+## Contributing
+
+Contributions, bug reports and platform testing are welcome. Before opening a pull request, read [CONTRIBUTING.md](CONTRIBUTING.md) for the build checks, crate boundaries and the pure-Rust and clean-room rules. Participation in this project follows the [Code of Conduct](CODE_OF_CONDUCT.md), and security issues can be reported as described in [SECURITY.md](SECURITY.md).
+
+## Citation
+
+If you use SynthRoute in research, benchmarks or a publication, please cite it as:
+
+> Nizam, F. (2026). *SynthRoute: Local Synthetic Tabular Data Generation* (Version 0.1.0) [Computer software]. https://github.com/Fazmin/SynthDataRoute
+
+```bibtex
+@software{nizam2026synthroute,
+  author  = {Nizam, Fazmin},
+  title   = {{SynthRoute}: Local Synthetic Tabular Data Generation},
+  year    = {2026},
+  version = {0.1.0},
+  url     = {https://github.com/Fazmin/SynthDataRoute},
+  license = {Apache-2.0}
+}
+```
+
+For the statistical and machine-learning papers behind the models and metrics implemented in SynthRoute, see [docs/clean-room/SOURCES.md](docs/clean-room/SOURCES.md).
+
+## License
+
+SynthRoute is open source under the [Apache License, Version 2.0](LICENSE).
